@@ -85,6 +85,17 @@ uv run --locked pytest -q
 
 The tests start their own mock and gateway servers on ephemeral loopback ports. LiteLLM can fetch public tiktoken vocabulary files on first use. Set `CUSTOM_TIKTOKEN_CACHE_DIR` to a writable, prepopulated cache for offline verification.
 
+## PostgreSQL foundation
+
+Phase 1.3A adds the database schema for future client authentication. The mock chat demo can still run without PostgreSQL. Migrations were validated on native PostgreSQL 17.12. Compose startup remains pending. Copy `.env.example` to `.env` for a new setup, or add its two PostgreSQL settings to your existing `.env`.
+
+```powershell
+docker compose up -d postgres
+uv run --locked alembic upgrade head
+```
+
+Run the migration once PostgreSQL is ready to accept connections. Keep the local Compose password and database URL in sync.
+
 ## Project docs
 
 - [Status](docs/STATUS.md) records checks and open risks.

@@ -6,6 +6,7 @@ from pydantic import (
     ConfigDict,
     Field,
     HttpUrl,
+    SecretStr,
     StringConstraints,
     field_validator,
 )
@@ -57,6 +58,7 @@ class Settings(BaseSettings):
     deployments: Annotated[tuple[Deployment, ...], Field(min_length=1)] | None = None
     max_attempts: Annotated[int, Field(ge=1)] = 2
     total_timeout_seconds: TimeoutSeconds = 20.0
+    database_url: SecretStr | None = None
 
     @field_validator("deployments")
     @classmethod
