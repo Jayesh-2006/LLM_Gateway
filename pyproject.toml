@@ -1,0 +1,23 @@
+[project]
+name = "llm-gateway"
+version = "0.1.0"
+description = "A small asynchronous LLM gateway"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.165.1",
+    "httpx==0.29.0",
+    "litellm==1.112.1",
+    "pydantic>=2,<3",
+    "pydantic-settings>=2,<3",
+    "uvicorn",
+]
+
+[dependency-groups]
+dev = ["httpx2", "openai==3.63.0", "pytest"]
+
+[build-system]
+requires = ["uv_build>=0.11.6,<0.12"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
