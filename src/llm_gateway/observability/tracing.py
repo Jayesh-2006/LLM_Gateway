@@ -91,9 +91,6 @@ class GatewayTracing:
             set_status_on_exception=False,
         )
 
-    def force_flush(self, timeout_millis: int = 2000) -> bool:
-        return self._provider is None or self._provider.force_flush(timeout_millis)
-
     def shutdown(self) -> None:
         if self._provider is not None:
             self._provider.shutdown()

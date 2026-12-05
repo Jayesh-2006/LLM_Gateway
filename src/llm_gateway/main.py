@@ -17,16 +17,16 @@ from redis.exceptions import RedisError
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from llm_gateway.accounting import Accounting, BudgetError
-from llm_gateway.adapter import UpstreamError
-from llm_gateway.auth import AuthenticatedClient, AuthenticationError, authenticate_client
+from llm_gateway.storage.accounting import Accounting, BudgetError
+from llm_gateway.providers.adapter import UpstreamError, create_upstream_transport
+from llm_gateway.security.auth import AuthenticatedClient, AuthenticationError, authenticate_client
 from llm_gateway.config import Settings
 from llm_gateway.contracts import ApiError, ChatRequest, ChatResponse, ErrorResponse
-from llm_gateway.database import create_database_engine, create_session_factory
-from llm_gateway.metrics import GatewayMetrics
-from llm_gateway.rate_limit import TokenBucket
-from llm_gateway.routing import AttemptRecord, complete_chat
-from llm_gateway.tracing import GatewayTracing, log_event, request_trace_context, span_outcome
+from llm_gateway.storage.database import create_database_engine, create_session_factory
+from llm_gateway.observability.metrics import GatewayMetrics
+from llm_gateway.security.rate_limit import TokenBucket
+from llm_gateway.providers.routing import complete_chat
+from llm_gateway.observability.tracing import GatewayTracing, log_event, request_trace_context, span_outcome
 
 
 _REDIS_TIMEOUT_SECONDS = 2.0
@@ -55,10 +55,12 @@ class RequestTelemetry:
         request_id = state["request_id"] = uuid4().hex
         started = perf_counter()
         status = 500
+        response_started = False
 
         async def observe_response(message: Message) -> None:
-            nonlocal status
+            nonlocal status, response_started
             if message["type"] == "http.response.start":
+                response_started = True
                 status = message["status"]
             await send(message)
 
@@ -77,7 +79,10 @@ class RequestTelemetry:
                 raise
             except Exception:
                 state["error_code"] = "internal_error"
-                raise
+                if response_started:
+                    raise RuntimeError("Gateway failed after starting the response.") from None
+                response = error_response(Request(scope), 500, "internal_error", "An internal gateway error occurred.")
+                await response(scope, receive, observe_response)
             finally:
                 duration = perf_counter() - started
                 code = state.get("error_code")
@@ -131,12 +136,16 @@ def create_app(*, trace_exporter: SpanExporter | None = None) -> FastAPI:
         try:
             engine = create_database_engine(settings) if settings.database_url is not None else None
             app.state.sessions = create_session_factory(engine) if engine is not None else None
-            async with Redis.from_url(
-                settings.redis_url.get_secret_value(),
-                socket_connect_timeout=_REDIS_TIMEOUT_SECONDS,
-                socket_timeout=_REDIS_TIMEOUT_SECONDS,
-                retry=Retry(NoBackoff(), 0),
-            ) as redis:
+            async with (
+                create_upstream_transport() as upstream,
+                Redis.from_url(
+                    settings.redis_url.get_secret_value(),
+                    socket_connect_timeout=_REDIS_TIMEOUT_SECONDS,
+                    socket_timeout=_REDIS_TIMEOUT_SECONDS,
+                    retry=Retry(NoBackoff(), 0),
+                ) as redis,
+            ):
+                app.state.upstream_transport = upstream
                 app.state.rate_limiter = TokenBucket(redis)
                 yield
         finally:
@@ -205,16 +214,14 @@ def create_app(*, trace_exporter: SpanExporter | None = None) -> FastAPI:
                 )
             span_outcome(rate_span, "admitted")
 
-        attempts: list[AttemptRecord] = []
-        request.state.attempts = attempts
         disconnected = asyncio.Event()
         disconnect_watcher = asyncio.create_task(wait_for_disconnect(request, disconnected))
         completion = asyncio.create_task(
             complete_chat(
                 settings=settings, body=body, request_id=request_id,
-                disconnected=disconnected, attempts=attempts,
+                disconnected=disconnected,
                 accounting=Accounting(request.app.state.sessions, client.id, request_id),
-                tracing=tracing, metrics=metrics,
+                tracing=tracing, metrics=metrics, transport=request.app.state.upstream_transport,
             )
         )
         try:

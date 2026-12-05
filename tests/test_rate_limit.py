@@ -10,7 +10,7 @@ from openai import OpenAI, RateLimitError
 from redis.asyncio import Redis
 
 from llm_gateway.main import create_app
-from llm_gateway.rate_limit import TokenBucket
+from llm_gateway.security.rate_limit import TokenBucket
 from mock_upstream import mock_upstream
 from test_auth import CHAT_PATH, admin_command, bearer
 from test_chat_http import CHAT, serve_gateway

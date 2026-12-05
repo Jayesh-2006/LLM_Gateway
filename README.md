@@ -85,6 +85,7 @@ A success contains one assistant choice, the alias in `model`, and `usage` from 
 | 502 | Unusable upstream response or other upstream failure |
 | 503 | Authentication, Redis, usage accounting or upstream unavailable, or a finite budget cannot price the next attempt (`budget_unpriceable`) |
 | 504 | Upstream attempt timed out |
+| 500 | Unexpected gateway error |
 
 Errors use `{"error":{"message":"…","type":"…","param":null,"code":"…"}}`. Only a raw upstream 429 or 503 triggers fallback. Other upstream errors, timeouts, malformed completions and client disconnects stop the route. If all allowed attempts fail, the gateway returns the last attempt's sanitized error, or a 504 if the overall timeout expires.
 
@@ -102,6 +103,10 @@ Copy `.env.example` to `.env` to customize the demo. Process variables override 
 | `LLM_GATEWAY_TRACE_EXPORTER` | `off` |
 
 The attempts run in pool order. Each has one HTTP dispatch available and can use only the time left under the overall timeout. PostgreSQL records the usage and cost status of each reserved attempt. The public response's `usage` continues to describe only the returned completion.
+
+Each gateway worker creates a verified SSL context and an HTTPX connection pool at startup and closes the pool at shutdown. LiteLLM uses an attempt-local handler that can reuse a connection to the same upstream origin. The pool allows 100 connections, keeps up to 20 idle connections, and expires idle connections after five seconds. The loopback mocks exercise TCP reuse. See the [pooling benchmark](docs/BENCHMARK.md#upstream-http-connection-pooling) for the measured results.
+
+A failed gateway response can accompany a committed provider charge if the upstream completed and settlement finished after its deadline. The SDK example above disables automatic retries because a retry starts a new gateway request and can incur another charge.
 
 ```powershell
 uv run --locked pytest -q

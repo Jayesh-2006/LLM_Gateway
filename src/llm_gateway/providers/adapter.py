@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Literal
 
@@ -26,6 +27,15 @@ _ERROR_USAGE_TIMEOUT_SECONDS = 0.1
 _FINISH_REASONS = {"stop", "length"}
 _USAGE_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
 _GEMINI_USAGE_KEYS = ("promptTokenCount", "candidatesTokenCount", "totalTokenCount")
+
+
+def create_upstream_transport() -> httpx.AsyncHTTPTransport:
+    return httpx.AsyncHTTPTransport(
+        verify=httpx.create_ssl_context(trust_env=False),
+        retries=0,
+        trust_env=False,
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=5.0),
+    )
 
 
 @dataclass
@@ -133,19 +143,20 @@ def _validate_wire_completion(
             raise _invalid_response()
 
 
-class _OneDispatchTransport(httpx.AsyncHTTPTransport):
-    """A single HTTP dispatch budget, owned by one SDK call."""
+class _OneDispatchTransport(httpx.AsyncBaseTransport):
+    """A single SDK call's dispatch guard over a borrowed transport."""
 
     def __init__(
         self,
         base_url: str,
+        upstream: httpx.AsyncBaseTransport,
         *,
         gemini: bool,
         observation: AttemptObservation,
         request_id: str | None,
         attempt_id: str | None,
     ):
-        super().__init__(retries=0, trust_env=False)
+        self.upstream = upstream
         self.origin = httpx.URL(base_url)
         self.gemini = gemini
         self.observation = observation
@@ -187,7 +198,7 @@ class _OneDispatchTransport(httpx.AsyncHTTPTransport):
         if self.attempt_id is not None:
             request.headers["X-Attempt-ID"] = self.attempt_id
         self.observation.dispatched = True
-        response = await super().handle_async_request(request)
+        response = await self.upstream.handle_async_request(request)
         self.observation.raw_status = response.status_code
         try:
             media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -238,49 +249,53 @@ async def complete(
     request_id: str | None = None,
     attempt_id: str | None = None,
     observation: AttemptObservation | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict:
     if observation is None:
         observation = AttemptObservation()
-    transport = _OneDispatchTransport(
-        base_url, gemini=upstream_model.startswith("gemini/"),
-        observation=observation, request_id=request_id, attempt_id=attempt_id,
-    )
-    client = AsyncHTTPHandler(transport=transport, follow_redirects=False, timeout=timeout)
-    try:
-        async with asyncio.timeout(timeout):
-            result = await litellm.acompletion(
-                model=upstream_model,
-                messages=messages,
-                api_base=base_url,
-                api_key="loopback-only",
-                timeout=timeout,
-                num_retries=0,
-                max_retries=0,
-                client=client,
-                stream=False,
-                caching=False,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                **{"no-log": True},
-            )
-        if transport.error is not None:
-            raise transport.error
-        return _normalize_completion(result, observation)
-    except Exception as exc:
-        error = transport.error
-        if error is None:
-            if isinstance(exc, UpstreamError):
-                error = exc
-            elif isinstance(exc, (TimeoutError, litellm.Timeout)):
-                error = _timeout()
-            else:
-                error = _invalid_response()
-        if not observation.dispatched:
-            error.outcome = "not_dispatched"
-        error.usage = observation.usage
-        raise error from None
-    finally:
-        await client.close()
+    # Standalone calls own their transport. Gateway attempts borrow the lifespan pool.
+    async with (nullcontext(transport) if transport is not None else create_upstream_transport()) as upstream:
+        guard = _OneDispatchTransport(
+            base_url, upstream, gemini=upstream_model.startswith("gemini/"),
+            observation=observation, request_id=request_id, attempt_id=attempt_id,
+        )
+        # Closing the handler closes the guard, whose inherited aclose is a no-op.
+        client = AsyncHTTPHandler(transport=guard, follow_redirects=False, timeout=timeout)
+        try:
+            async with asyncio.timeout(timeout):
+                result = await litellm.acompletion(
+                    model=upstream_model,
+                    messages=messages,
+                    api_base=base_url,
+                    api_key="loopback-only",
+                    timeout=timeout,
+                    num_retries=0,
+                    max_retries=0,
+                    client=client,
+                    stream=False,
+                    caching=False,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    **{"no-log": True},
+                )
+            if guard.error is not None:
+                raise guard.error
+            return _normalize_completion(result, observation)
+        except Exception as exc:
+            error = guard.error
+            if error is None:
+                if isinstance(exc, UpstreamError):
+                    error = exc
+                elif isinstance(exc, (TimeoutError, litellm.Timeout)):
+                    error = _timeout()
+                else:
+                    error = _invalid_response()
+            if not observation.dispatched:
+                error.outcome = "not_dispatched"
+            error.usage = observation.usage
+            raise error from None
+        finally:
+            await client.close()
 
 
 def _normalize_completion(result: object, observation: AttemptObservation) -> dict:

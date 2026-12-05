@@ -5,15 +5,16 @@ from dataclasses import dataclass
 from time import perf_counter
 from typing import Literal
 
+from httpx import AsyncBaseTransport
 from opentelemetry.trace import SpanKind, get_current_span
 from pydantic import ValidationError
 
-from llm_gateway.accounting import Accounting, BudgetError, UsageReceipt
-from llm_gateway.adapter import AttemptObservation, UpstreamError, complete
+from llm_gateway.storage.accounting import Accounting, BudgetError, UsageReceipt
+from llm_gateway.providers.adapter import AttemptObservation, UpstreamError, complete
 from llm_gateway.config import Deployment, Settings
 from llm_gateway.contracts import ChatRequest, ChatResponse
-from llm_gateway.metrics import GatewayMetrics
-from llm_gateway.tracing import DISABLED_TRACING, GatewayTracing, log_event, span_outcome
+from llm_gateway.observability.metrics import GatewayMetrics
+from llm_gateway.observability.tracing import DISABLED_TRACING, GatewayTracing, log_event, span_outcome
 
 
 @dataclass(frozen=True)
@@ -73,11 +74,12 @@ async def _run_attempt(
     attempt_id: str,
     disconnected: asyncio.Event,
     expires_at: float,
-    attempts: list[AttemptRecord],
+    attempts: list[AttemptRecord] | None,
     accounting: Accounting | None,
     tracing: GatewayTracing,
     metrics: GatewayMetrics | None,
     fallback_reason: str | None,
+    transport: AsyncBaseTransport | None,
 ) -> ChatResponse:
     loop = asyncio.get_running_loop()
     total_timeout = asyncio.timeout_at(expires_at)
@@ -134,6 +136,7 @@ async def _run_attempt(
                         request_id=request_id,
                         attempt_id=attempt_id,
                         observation=observation,
+                        transport=transport,
                     )
                     payload["model"] = settings.model_alias
                     result = ChatResponse.model_validate(payload)
@@ -183,7 +186,7 @@ async def _run_attempt(
             request_id, attempt_id, deployment.name, outcome, observation.usage if usage is None else usage,
             error_code, observation.dispatched,
         )
-        if reservation is not None or accounting is None:
+        if attempts is not None and (reservation is not None or accounting is None):
             attempts.append(record)
         if reservation is not None and accounting is not None:
             # A committed hold survives interruption. Give settlement its own DB deadline.
@@ -207,10 +210,11 @@ async def complete_chat(
     body: ChatRequest,
     request_id: str,
     disconnected: asyncio.Event,
-    attempts: list[AttemptRecord],
+    attempts: list[AttemptRecord] | None = None,
     accounting: Accounting | None = None,
     tracing: GatewayTracing = DISABLED_TRACING,
     metrics: GatewayMetrics | None = None,
+    transport: AsyncBaseTransport | None = None,
 ) -> ChatResponse:
     expires_at = asyncio.get_running_loop().time() + settings.total_timeout_seconds
     messages = [message.model_dump() for message in body.messages]
@@ -230,7 +234,7 @@ async def complete_chat(
                         deployment=deployment, settings=settings, body=body, messages=messages,
                         request_id=request_id, attempt_id=f"{request_id}-{ordinal}", disconnected=disconnected,
                         expires_at=expires_at, attempts=attempts, accounting=accounting, tracing=tracing,
-                        metrics=metrics, fallback_reason=fallback_reason,
+                        metrics=metrics, fallback_reason=fallback_reason, transport=transport,
                     )
                 except UpstreamError as error:
                     if not error.fallback_eligible or ordinal == len(pool):

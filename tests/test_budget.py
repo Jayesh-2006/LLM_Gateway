@@ -9,12 +9,12 @@ from fastapi.testclient import TestClient
 from openai import OpenAI, RateLimitError
 from sqlalchemy import select, text
 
-from llm_gateway import accounting as usage_accounting
+from llm_gateway.storage import accounting as usage_accounting
 from llm_gateway.config import Deployment, Pricing, Settings
 from llm_gateway.contracts import ChatRequest
-from llm_gateway.database import create_database_engine, create_session_factory
+from llm_gateway.storage.database import create_database_engine, create_session_factory
 from llm_gateway.main import create_app
-from llm_gateway.models import UsageAttempt
+from llm_gateway.storage.models import UsageAttempt
 from mock_upstream import RAW_UPSTREAM_SECRET, mock_upstream
 from test_auth import CHAT_PATH, admin_command, bearer
 from test_chat_http import CHAT, serve_gateway

@@ -1,12 +1,13 @@
 import asyncio
 from time import monotonic
 
+import httpx
 import pytest
 
-from llm_gateway.adapter import UpstreamError
+from llm_gateway.providers.adapter import UpstreamError
 from llm_gateway.config import Settings
 from llm_gateway.contracts import ChatRequest
-from llm_gateway.routing import AttemptRecord, complete_chat
+from llm_gateway.providers.routing import AttemptRecord, complete_chat
 from mock_upstream import mock_upstream
 from test_chat_http import CHAT
 from test_fallback_http import GEMINI, GROQ, assert_attempts
@@ -17,13 +18,15 @@ REQUEST_ID = "routing-test"
 
 
 async def route(settings, attempts):
-    return await complete_chat(
-        settings=settings,
-        body=ChatRequest.model_validate(CHAT),
-        request_id=REQUEST_ID,
-        disconnected=asyncio.Event(),
-        attempts=attempts,
-    )
+    async with httpx.AsyncHTTPTransport(retries=0, trust_env=False) as transport:
+        return await complete_chat(
+            settings=settings,
+            body=ChatRequest.model_validate(CHAT),
+            request_id=REQUEST_ID,
+            disconnected=asyncio.Event(),
+            attempts=attempts,
+            transport=transport,
+        )
 
 
 @pytest.mark.parametrize(

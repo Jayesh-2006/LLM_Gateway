@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from llm_gateway.config import Deployment, Pricing
 from llm_gateway.contracts import ChatRequest
-from llm_gateway.models import MAX_MONTHLY_BUDGET_PICOUSD, Client, UsageAttempt
+from llm_gateway.storage.models import MAX_MONTHLY_BUDGET_PICOUSD, Client, UsageAttempt
 
 
 _DATABASE_TIMEOUT_SECONDS = 5.0
@@ -97,35 +97,62 @@ class Accounting:
         self, deployment: Deployment, price: Pricing | None, body: ChatRequest, *, attempt_id: str
     ) -> str:
         estimate = None if price is None else _estimate_cost(body, price)
-        async with self._transaction() as session:
-            # Serialize reservations and settlement for this client. The aggregate reads after the lock.
-            client = await self._lock_client(session)
-            budget = client.monthly_budget_picousd
-            if budget is not None:
-                if estimate is None:
-                    raise BudgetError(503, "budget_unpriceable", "The deployment has no configured price.")
-                totals = await _usage_totals(session, self.client_id, self.period)
-                if totals["unbounded_attempts"]:
-                    raise BudgetError(
-                        503, "budget_unpriceable", "The client has unresolved costs without a reservation."
-                    )
-                committed = totals["recorded_cost_picousd"] + totals["reconciled_cost_picousd"]
-                if committed + totals["reserved_picousd"] + estimate > budget:
-                    raise BudgetError(429, "budget_exhausted", "The client's monthly budget was reached.")
+        inserted = False
+        try:
+            async with self._transaction() as session:
+                # Serialize reservations and settlement for this client. The aggregate reads after the lock.
+                client = await self._lock_client(session)
+                budget = client.monthly_budget_picousd
+                if budget is not None:
+                    if estimate is None:
+                        raise BudgetError(503, "budget_unpriceable", "The deployment has no configured price.")
+                    totals = await _usage_totals(session, self.client_id, self.period)
+                    if totals["unbounded_attempts"]:
+                        raise BudgetError(
+                            503, "budget_unpriceable", "The client has unresolved costs without a reservation."
+                        )
+                    committed = totals["recorded_cost_picousd"] + totals["reconciled_cost_picousd"]
+                    if committed + totals["reserved_picousd"] + estimate > budget:
+                        raise BudgetError(429, "budget_exhausted", "The client's monthly budget was reached.")
 
-            attempt = UsageAttempt(
-                attempt_id=attempt_id,
-                client_id=self.client_id,
-                request_id=self.request_id,
-                period=self.period,
-                deployment=deployment.name,
-                model=deployment.model,
-                state="pending",
-                reserved_picousd=estimate,
-                input_price_picousd_per_token=None if price is None else price.input_microusd_per_million,
-                output_price_picousd_per_token=None if price is None else price.output_microusd_per_million,
-            )
-            session.add(attempt)
+                attempt = UsageAttempt(
+                    attempt_id=attempt_id,
+                    client_id=self.client_id,
+                    request_id=self.request_id,
+                    period=self.period,
+                    deployment=deployment.name,
+                    model=deployment.model,
+                    state="pending",
+                    reserved_picousd=estimate,
+                    input_price_picousd_per_token=None if price is None else price.input_microusd_per_million,
+                    output_price_picousd_per_token=None if price is None else price.output_microusd_per_million,
+                )
+                session.add(attempt)
+                # A successful flush proves this call inserted the row, even if commit acknowledgement is lost.
+                await session.flush()
+                inserted = True
+        except (BudgetError, asyncio.CancelledError) as error:
+            if inserted:
+                # The transaction has exited and the reservation never returned to the dispatcher.
+                # Keep this recovery bounded by the normal settlement deadline.
+                recovery = asyncio.create_task(self.settle(
+                    attempt_id,
+                    dispatched=False,
+                    usage=None,
+                    outcome="not_dispatched",
+                    error_code=error.code if isinstance(error, BudgetError) else "reservation_interrupted",
+                    confirmed_unbilled=False,
+                    missing_ok=True,
+                ))
+                try:
+                    await asyncio.shield(recovery)
+                except BudgetError:
+                    # If the database is still unavailable, leave any hold for reconciliation.
+                    pass
+                except asyncio.CancelledError:
+                    await asyncio.gather(recovery, return_exceptions=True)
+                    raise
+            raise
         return attempt_id
 
     async def settle(
@@ -138,10 +165,13 @@ class Accounting:
         error_code: str | None,
         confirmed_unbilled: bool,
         on_commit: Callable[[UsageReceipt], None] | None = None,
+        missing_ok: bool = False,
     ) -> UsageReceipt | None:
         async with self._transaction() as session:
             await self._lock_client(session)
             row = await session.get(UsageAttempt, reservation)
+            if row is None and missing_ok:
+                return None
             if row is None or row.client_id != self.client_id or row.request_id != self.request_id:
                 raise BudgetError(503, "accounting_unavailable", "Usage accounting is unavailable.")
             if row.state != "pending":

@@ -10,7 +10,7 @@ import uvicorn
 from openai import OpenAI, RateLimitError
 from pydantic import ValidationError
 
-from llm_gateway.auth import AuthenticatedClient, authenticate_client
+from llm_gateway.security.auth import AuthenticatedClient, authenticate_client
 from llm_gateway.config import Settings
 from llm_gateway.main import create_app
 from mock_upstream import RAW_UPSTREAM_SECRET, mock_upstream
@@ -99,6 +99,33 @@ def test_openai_sdk_completion(gateway):
         assert completion.usage.total_tokens == 7
         assert completion._request_id
         assert upstream.count() == 1
+
+
+@pytest.mark.parametrize("model", ["groq/gateway-mock", "gemini/gemini-2.5-flash"])
+def test_sequential_chats_reuse_an_upstream_connection(gateway, model):
+    with gateway(model=model) as (base_url, upstream):
+        with httpx.Client(trust_env=False, timeout=20) as client:
+            responses = [client.post(f"{base_url}/chat/completions", json=CHAT) for _ in range(3)]
+
+        assert [response.status_code for response in responses] == [200, 200, 200]
+        request_ids = [response.headers["x-request-id"] for response in responses]
+        assert len(set(request_ids)) == 3
+        posts = upstream.posts()
+        assert [post.request_id for post in posts] == request_ids
+        assert [post.attempt_id for post in posts] == [f"{request_id}-1" for request_id in request_ids]
+        assert len({post.connection_id for post in posts}) == 1
+
+
+def test_gateway_shutdown_closes_idle_upstream_connection(monkeypatch, allow_rate_limit):
+    with mock_upstream() as upstream:
+        monkeypatch.setenv("LLM_GATEWAY_UPSTREAM_BASE_URL", upstream.base_url("keepalive"))
+        with serve_gateway(regression_app(monkeypatch)) as base_url:
+            response = httpx.post(f"{base_url}/chat/completions", json=CHAT, trust_env=False, timeout=20)
+            assert response.status_code == 200
+            assert not upstream.wait_for_disconnect("keepalive", timeout=0.1)
+
+        # Keep the mock running after gateway shutdown to see EOF from the gateway.
+        assert upstream.wait_for_disconnect("keepalive")
 
 
 @pytest.mark.parametrize(

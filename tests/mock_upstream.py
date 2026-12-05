@@ -32,6 +32,7 @@ class ObservedPost:
     path: str
     request_id: str | None
     attempt_id: str | None
+    connection_id: int
 
 
 class MockUpstream(ThreadingHTTPServer):
@@ -41,6 +42,7 @@ class MockUpstream(ThreadingHTTPServer):
         self._latest_request = {}
         self._posts: list[ObservedPost] = []
         self._disconnects = Counter()
+        self._connections = 0
         self._changes = Condition()
         self.stopping = Event()
 
@@ -58,6 +60,11 @@ class MockUpstream(ThreadingHTTPServer):
     def posts(self):
         with self._changes:
             return tuple(self._posts)
+
+    def record_connection(self):
+        with self._changes:
+            self._connections += 1
+            return self._connections
 
     def wait_for_request(self, case, timeout=5):
         with self._changes:
@@ -128,6 +135,10 @@ class MockRequestHandler(BaseHTTPRequestHandler):
     server: MockUpstream
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        super().setup()
+        self.connection_id = self.server.record_connection()
+
     def log_message(self, *_args):
         pass
 
@@ -137,7 +148,10 @@ class MockRequestHandler(BaseHTTPRequestHandler):
         raw_request = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         request = json.loads(raw_request)
         self.server.record_request(
-            ObservedPost(case, path, self.headers.get("X-Request-ID"), self.headers.get("X-Attempt-ID")),
+            ObservedPost(
+                case, path, self.headers.get("X-Request-ID"), self.headers.get("X-Attempt-ID"),
+                self.connection_id,
+            ),
             request,
         )
         if case == "timeout":

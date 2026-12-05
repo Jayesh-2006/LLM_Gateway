@@ -8,11 +8,11 @@ from fastapi.testclient import TestClient
 from openai import OpenAI
 
 from llm_gateway.admin import main
-from llm_gateway.auth import generate_api_key, hash_api_key
+from llm_gateway.security.auth import generate_api_key, hash_api_key
 from llm_gateway.config import Settings
-from llm_gateway.database import create_database_engine, create_session_factory
+from llm_gateway.storage.database import create_database_engine, create_session_factory
 from llm_gateway.main import create_app
-from llm_gateway.models import ApiKey
+from llm_gateway.storage.models import ApiKey
 from mock_upstream import mock_upstream
 from test_chat_http import CHAT, serve_gateway
 

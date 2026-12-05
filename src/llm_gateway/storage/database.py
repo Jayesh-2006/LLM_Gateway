@@ -2,7 +2,7 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
-from .config import Settings
+from ..config import Settings
 
 
 def database_url(settings: Settings) -> URL:

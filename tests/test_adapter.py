@@ -1,9 +1,10 @@
 import asyncio
 from functools import partial
 
+import httpx
 import pytest
 
-from llm_gateway.adapter import UpstreamError, complete
+from llm_gateway.providers.adapter import UpstreamError, complete
 from mock_upstream import MOCK_CONTENT, RAW_UPSTREAM_SECRET, mock_upstream
 
 
@@ -64,6 +65,24 @@ def test_dropped_response_is_not_replayed():
         assert upstream.count("dropped") == 1
 
 
+def test_attempt_blocks_a_second_sdk_dispatch_with_shared_pool(monkeypatch):
+    async def dispatch_twice(*, client, api_base, **_kwargs):
+        url = f"{api_base}/chat/completions"
+        assert (await client.post(url, json={})).status_code == 200
+        await client.post(url, json={})
+
+    async def exercise(upstream):
+        async with httpx.AsyncHTTPTransport(retries=0, trust_env=False) as transport:
+            with pytest.raises(UpstreamError) as caught:
+                await groq_completion(base_url=upstream.base_url(), transport=transport)
+            assert caught.value.code == "upstream_invalid_response"
+
+    monkeypatch.setattr("llm_gateway.providers.adapter.litellm.acompletion", dispatch_twice)
+    with mock_upstream() as upstream:
+        asyncio.run(exercise(upstream))
+        assert upstream.count() == 1
+
+
 def test_cancellation_propagates_and_closes_upstream_socket():
     async def cancel_request(upstream):
         attempt = asyncio.create_task(groq_completion(base_url=upstream.base_url("timeout")))
@@ -87,3 +106,46 @@ def test_success_closes_idle_upstream_connection():
         assert completion["choices"][0]["message"]["content"] == MOCK_CONTENT
         assert upstream.wait_for_disconnect("keepalive")
         assert upstream.count("keepalive") == 1
+
+
+@pytest.mark.parametrize(
+    "failure, expected_code",
+    [("dropped", "upstream_connection_error"), ("timeout", "upstream_timeout"), ("cancelled", None)],
+)
+def test_shared_pool_recovers_after_failed_connection(failure, expected_code):
+    async def exercise(upstream):
+        limits = httpx.Limits(max_connections=1)
+        async with httpx.AsyncHTTPTransport(limits=limits, retries=0, trust_env=False) as transport:
+            await groq_completion(base_url=upstream.base_url(), transport=transport)
+            if failure == "cancelled":
+                task = asyncio.create_task(
+                    groq_completion(base_url=upstream.base_url("timeout"), transport=transport)
+                )
+                try:
+                    assert await asyncio.to_thread(upstream.wait_for_request, "timeout")
+                finally:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+            else:
+                with pytest.raises(UpstreamError) as caught:
+                    await groq_completion(
+                        base_url=upstream.base_url(failure),
+                        timeout=1 if failure == "timeout" else 10,
+                        transport=transport,
+                    )
+                assert caught.value.code == expected_code
+            if failure != "dropped":
+                assert await asyncio.to_thread(upstream.wait_for_disconnect, "timeout")
+
+            completion = await groq_completion(base_url=upstream.base_url(), transport=transport)
+            assert completion["choices"][0]["message"]["content"] == MOCK_CONTENT
+
+    with mock_upstream() as upstream:
+        asyncio.run(exercise(upstream))
+        initial, failed, resumed = upstream.posts()
+        assert [initial.case, failed.case, resumed.case] == [
+            "success", "dropped" if failure == "dropped" else "timeout", "success",
+        ]
+        assert initial.connection_id == failed.connection_id
+        assert resumed.connection_id != failed.connection_id

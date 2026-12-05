@@ -80,6 +80,7 @@ def test_groq_503_falls_back_to_gemini(pooled_gateway):
         assert_attempts(posts, response.headers["x-request-id"], "unavailable", "success")
         assert posts[0].path.endswith("/chat/completions")
         assert posts[1].path.endswith(":generateContent")
+        assert posts[0].connection_id == posts[1].connection_id
 
 
 def test_gemini_429_falls_back_with_explicit_missing_usage_for_sdk(pooled_gateway):
@@ -183,17 +184,24 @@ def test_attempt_limit_caps_a_three_deployment_pool(
 def test_concurrent_requests_have_independent_fallback_and_attempt_ids(pooled_gateway):
     async def send_requests(base_url):
         async with httpx.AsyncClient(trust_env=False, timeout=20) as client:
-            return await asyncio.gather(
+            concurrent = await asyncio.gather(
                 *(client.post(f"{base_url}/chat/completions", json=CHAT) for _ in range(8))
             )
+            followup = await client.post(f"{base_url}/chat/completions", json=CHAT)
+            return concurrent, followup
 
     with pooled_gateway((GROQ, "unavailable"), (GEMINI, "success")) as (base_url, upstream):
-        responses = asyncio.run(send_requests(base_url))
+        responses, followup = asyncio.run(send_requests(base_url))
         assert all(response.status_code == 200 for response in responses)
+        assert followup.status_code == 200
         request_ids = {response.headers["x-request-id"] for response in responses}
         assert len(request_ids) == 8
-        posts = upstream.posts()
+        *posts, followup_primary, followup_backup = upstream.posts()
         assert len(posts) == 16
         for request_id in request_ids:
             matching_posts = [post for post in posts if post.request_id == request_id]
             assert_attempts(matching_posts, request_id, "unavailable", "success")
+        assert_attempts(
+            (followup_primary, followup_backup), followup.headers["x-request-id"], "unavailable", "success"
+        )
+        assert followup_primary.connection_id in {post.connection_id for post in posts}

@@ -156,10 +156,8 @@ def verify_run(result, mock, metric, usage, mode):
     statuses = result["all_status_counts"]
     expected_code = {"rate": "client_rate_limited", "budget": "budget_exhausted"}.get(mode)
     expected_statuses = {"200", "429"} if expected_code else {"200"}
+    errors = result["all_error_counts"]
     assert result["requests"] > 0, "measurement window contains no requests"
-    if expected_code:
-        assert result["all_error_counts"].get(expected_code) == statuses["429"] > 0
-    # The HTTP and histogram counts must reconcile even if a normal load cell sees 503.
     for status, count in statuses.items():
         assert metric("requests_total", route="chat", status=status) == count
     assert metric("request_duration_seconds_count", route="chat") == result["all_requests"]
@@ -169,28 +167,41 @@ def verify_run(result, mock, metric, usage, mode):
         "output_tokens": usage["output_tokens"] - int(metric("tokens_total", direction="output")),
         "cost_picousd": cost - round(metric("recorded_cost_usd_total") * 10**12),
     }
+    assert not any(result["ledger_minus_metrics"].values())
+    assert metric("tokens_total", direction="total") == usage["total_tokens"]
+    assert metric("rate_limit_rejections_total") == errors.get("client_rate_limited", 0)
+    assert metric("budget_rejections_total", reason="exhausted") == errors.get("budget_exhausted", 0)
+
+    attempts = mock["primary_requests"] + mock["backup_requests"]
+    mock_successes = attempts - mock["primary_failures"]
+    dispatched = metric("upstream_duration_seconds_count", provider="groq")
+    outcomes = {
+        outcome: metric("upstream_attempts_total", provider="groq", outcome=outcome)
+        for outcome in ("success", "explicit_rejection", "ambiguous")
+    }
+    fallbacks = metric("fallbacks_total", reason="upstream_unavailable")
+    priced, remainder = divmod(cost, PICOUSD_PER_SUCCESS)
+    # A handoff can fail before the mock sees it, and a priced response can fail during settlement.
+    assert not remainder and success <= priced <= mock_successes
+    assert usage["input_tokens"] == priced * 5 and usage["output_tokens"] == priced * 2
+    assert usage["total_tokens"] == priced * 7
+    assert usage["pending_attempts"] + usage["unresolved_attempts"] <= usage["attempts"] - priced
+    assert dispatched == sum(outcomes.values())
+    assert attempts <= dispatched <= usage["attempts"]
+    assert success <= outcomes["success"] <= mock_successes
+    assert mock["backup_requests"] <= fallbacks <= outcomes["explicit_rejection"] <= mock["primary_failures"]
+
     if mode == "budget":
         assert not any(mock.values()) and usage["attempts"] == 0
-    if set(statuses) - expected_statuses:
+    if set(statuses) - expected_statuses or set(errors) - ({expected_code} if expected_code else set()):
         return False
+    if expected_code:
+        assert errors.get(expected_code) == statuses.get("429", 0) > 0
     assert success > 0 or expected_code == "budget_exhausted"
-    assert not any(result["ledger_minus_metrics"].values())
-    assert mock["primary_requests"] == success and mock["backup_requests"] == mock["primary_failures"]
-    attempts = mock["primary_requests"] + mock["backup_requests"]
-    rejects = statuses.get("429", 0)
-    assert metric("requests_total", route="chat", status="200") == success
-    assert metric("requests_total", route="chat", status="429") == rejects
-    assert metric("upstream_attempts_total", provider="groq", outcome="success") == success
-    assert metric("upstream_attempts_total", provider="groq", outcome="explicit_rejection") == mock["primary_failures"]
-    assert metric("upstream_duration_seconds_count", provider="groq") == attempts
-    assert metric("fallbacks_total", reason="upstream_unavailable") == mock["backup_requests"]
-    assert metric("rate_limit_rejections_total") == (rejects if mode == "rate" else 0)
-    assert metric("budget_rejections_total", reason="exhausted") == (rejects if mode == "budget" else 0)
-    assert usage["attempts"] == attempts and not (usage["pending_attempts"] or usage["unresolved_attempts"])
-    for direction, per_request in (("input", 5), ("output", 2)):
-        assert metric("tokens_total", direction=direction) == usage[f"{direction}_tokens"] == per_request * success
-    cost = usage["recorded_cost_picousd"]
-    assert cost == PICOUSD_PER_SUCCESS * success
+    assert priced == outcomes["success"] == success == mock_successes
+    assert outcomes["explicit_rejection"] == mock["primary_failures"] == fallbacks == mock["backup_requests"]
+    assert usage["attempts"] == dispatched == attempts
+    assert not (usage["pending_attempts"] or usage["unresolved_attempts"])
     return True
 
 
@@ -206,7 +217,7 @@ def case(http, env, processes, mode, users, warmup, duration):
             admin(env, "set-budget", client_id, "--monthly-usd", 0 if mode == "budget" else 10)
             key = admin(env, "issue-key", client_id)["api_key"]
         initial = exposition(http) if key else {}
-        mock_before = http.get(f"{MOCK}/stats").raise_for_status().json()
+        http.post(f"{MOCK}/stats/reset").raise_for_status()
         process = gateway_process if key else mock_process
         resource_before = resource_sample(process)
         result = workload(GATEWAY if key else MOCK, key, users, warmup, duration)
@@ -214,9 +225,11 @@ def case(http, env, processes, mode, users, warmup, duration):
         if resource_before and resource_after:
             result["server_cpu_seconds"] = resource_after["cpu_seconds"] - resource_before["cpu_seconds"]
             result["server_end_rss_mib"] = resource_after["rss_mib"]
-        mock_after = http.get(f"{MOCK}/stats").raise_for_status().json()
-        mock = {name: value - mock_before[name] for name, value in mock_after.items()}
+        mock = http.get(f"{MOCK}/stats").raise_for_status().json()
         result["mock"] = mock
+        posts = mock["primary_requests"] + mock["backup_requests"]
+        assert int(posts > 0) <= mock["tcp_connections"] <= posts
+        result["reused_connection_posts"] = posts - mock["tcp_connections"]
         if key is None:
             assert result["all_successful_requests"] == result["all_requests"] == mock["primary_requests"] > 0
         else:
@@ -233,7 +246,8 @@ def case(http, env, processes, mode, users, warmup, duration):
                 if attempt_count else None
             )
             result["accounting"] = {field: usage[field] for field in (
-                "attempts", "pending_attempts", "unresolved_attempts", "input_tokens", "output_tokens", "recorded_cost_picousd",
+                "attempts", "pending_attempts", "unresolved_attempts", "input_tokens", "output_tokens", "total_tokens",
+                "recorded_cost_picousd",
             )}
             result["gateway_attempts"] = attempt_count
             result["expected_outcomes"] = verify_run(result, mock, delta, usage, mode)

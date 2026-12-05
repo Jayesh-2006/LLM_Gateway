@@ -2,11 +2,12 @@ import asyncio
 from uuid import uuid4
 
 import httpx
+import pytest
 from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 
 from llm_gateway.main import create_app
-from llm_gateway.models import UsageAttempt
+from llm_gateway.storage.models import UsageAttempt
 from mock_upstream import mock_upstream
 from test_auth import admin_command, bearer
 from test_budget import (
@@ -132,3 +133,49 @@ def test_commit_after_settlement_deadline_still_records_usage_metrics(budget_env
     assert _sample(samples, "tokens_total", direction="input") == 5
     assert _sample(samples, "tokens_total", direction="output") == 2
     assert _sample(samples, "recorded_cost_usd_total") == 0.000002
+
+
+@pytest.mark.parametrize(
+    ("deadline", "commit_delay", "status", "error_code"),
+    [
+        (20, 5.2, 503, "accounting_unavailable"),
+        (2, 2.2, 504, "upstream_timeout"),
+    ],
+    ids=["accounting-deadline", "route-deadline"],
+)
+def test_committed_reservation_is_released_before_dispatch_after_deadline(
+    budget_env, capsys, deadline, commit_delay, status, error_code,
+):
+    _, key = _client(capsys, TWO_OUTPUT_TOKENS_USD)
+    budget_env.setenv("LLM_GATEWAY_TOTAL_TIMEOUT_SECONDS", str(deadline))
+    delayed = False
+
+    def delay_reservation_commit(session):
+        nonlocal delayed
+        if not delayed and any(
+            isinstance(row, UsageAttempt) and row.state == "pending"
+            for row in (*session.new, *session.identity_map.values())
+        ):
+            delayed = True
+            session.connection().execute(text("SELECT pg_sleep(:delay)"), {"delay": commit_delay})
+
+    with mock_upstream() as upstream:
+        _configure(budget_env, _deployment(upstream, "success"), pricing={GROQ: OUTPUT_ONLY_PRICE})
+        with serve_gateway(create_app()) as base_url, httpx.Client(trust_env=False, timeout=20) as http:
+            event.listen(Session, "before_commit", delay_reservation_commit)
+            try:
+                interrupted = http.post(f"{base_url}/chat/completions", headers=bearer(key), json=CHAT_WITH_CAP)
+            finally:
+                event.remove(Session, "before_commit", delay_reservation_commit)
+
+            assert delayed
+            _assert_rejection(interrupted, error_code, status=status)
+            assert upstream.count("success") == 0
+            released, = _attempts(interrupted.headers["x-request-id"])
+            assert released.state == "released" and released.cost_picousd == 0
+            assert released.dispatched is False and released.outcome == "not_dispatched"
+            assert _usage(released) == (None, None, None)
+
+            completed = http.post(f"{base_url}/chat/completions", headers=bearer(key), json=CHAT_WITH_CAP)
+            assert completed.status_code == 200
+            assert upstream.count("success") == 1

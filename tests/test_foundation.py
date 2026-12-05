@@ -22,6 +22,22 @@ def test_health():
     assert response.json() == {"status": "ok"}
 
 
+def test_unexpected_request_error_uses_the_safe_error_contract(caplog):
+    app = create_app()
+
+    @app.get("/unexpected")
+    async def unexpected():
+        raise RuntimeError("synthetic-private-error")
+
+    with TestClient(app) as client:
+        response = client.get("/unexpected")
+
+    assert response.status_code == 500
+    assert response.headers["X-Request-ID"]
+    assert response.json()["error"]["code"] == "internal_error"
+    assert "synthetic-private-error" not in response.text + caplog.text
+
+
 def test_dotenv_and_environment_precedence(tmp_path, monkeypatch):
     (tmp_path / ".env").write_text(
         'LLM_GATEWAY_APP_NAME="Local Gateway"\nUNRELATED_SETTING=ignored\n',

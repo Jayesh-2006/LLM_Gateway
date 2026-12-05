@@ -12,7 +12,7 @@ from prometheus_client import CONTENT_TYPE_LATEST
 from prometheus_client.parser import text_string_to_metric_families
 
 from llm_gateway.main import create_app
-from llm_gateway.metrics import GatewayMetrics
+from llm_gateway.observability.metrics import GatewayMetrics
 from mock_upstream import MOCK_CONTENT, RAW_UPSTREAM_SECRET, mock_upstream
 from test_auth import CHAT_PATH, admin_command, bearer
 from test_budget import (

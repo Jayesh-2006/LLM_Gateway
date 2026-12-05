@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from llm_gateway.rate_limit import TokenBucket
+from llm_gateway.security.rate_limit import TokenBucket
 
 
 @pytest.fixture

@@ -12,8 +12,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .models import ApiKey, Client
-from .tracing import DISABLED_TRACING, span_outcome
+from ..storage.models import ApiKey, Client
+from ..observability.tracing import DISABLED_TRACING, span_outcome
 
 
 bearer = HTTPBearer(auto_error=False, scheme_name="GatewayAPIKey")
@@ -95,6 +95,4 @@ async def _authenticate_client(
     if row is None:
         raise AuthenticationError(401, "invalid_api_key", "A valid gateway API key is required.")
 
-    client = AuthenticatedClient(*row)
-    request.state.client_id = client.id
-    return client
+    return AuthenticatedClient(*row)

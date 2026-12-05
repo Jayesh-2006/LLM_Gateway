@@ -6,8 +6,8 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from llm_gateway.config import Settings
-from llm_gateway.database import database_url
-from llm_gateway.models import Base
+from llm_gateway.storage.database import database_url
+from llm_gateway.storage.models import Base
 
 
 def run_migrations_offline() -> None:

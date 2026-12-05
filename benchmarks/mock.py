@@ -4,8 +4,8 @@ import argparse
 import asyncio
 
 import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
 
 
 def create_mock(delay_ms: int, failure_every: int) -> FastAPI:
@@ -14,6 +14,7 @@ def create_mock(delay_ms: int, failure_every: int) -> FastAPI:
         telemetry={"tracing": False, "metrics": False, "logs": False},
     )
     counts = {"primary_requests": 0, "primary_failures": 0, "backup_requests": 0}
+    peers: set[tuple[str, int]] = set()
 
     @app.get("/health")
     async def health():
@@ -21,7 +22,14 @@ def create_mock(delay_ms: int, failure_every: int) -> FastAPI:
 
     @app.get("/stats")
     async def stats():
-        return counts.copy()
+        return {**counts, "tcp_connections": len(peers)}
+
+    @app.post("/stats/reset", status_code=204)
+    async def reset_stats():
+        for counter in counts:
+            counts[counter] = 0
+        peers.clear()
+        return Response(status_code=204)
 
     async def reply(payload: dict, *, fail: bool = False):
         if delay_ms:
@@ -40,14 +48,16 @@ def create_mock(delay_ms: int, failure_every: int) -> FastAPI:
         }
 
     @app.post("/v1/chat/completions")
-    async def primary(payload: dict):
+    async def primary(payload: dict, request: Request):
+        peers.add(request.client)
         counts["primary_requests"] += 1
         fail = failure_every > 0 and counts["primary_requests"] % failure_every == 0
         counts["primary_failures"] += int(fail)
         return await reply(payload, fail=fail)
 
     @app.post("/backup/v1/chat/completions")
-    async def backup(payload: dict):
+    async def backup(payload: dict, request: Request):
+        peers.add(request.client)
         counts["backup_requests"] += 1
         return await reply(payload)
 

@@ -8,8 +8,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from llm_gateway.config import Settings
-from llm_gateway.database import create_database_engine, create_session_factory, database_url
-from llm_gateway.models import ApiKey, Client
+from llm_gateway.storage.database import create_database_engine, create_session_factory, database_url
+from llm_gateway.storage.models import ApiKey, Client
 
 
 @pytest.mark.parametrize(
