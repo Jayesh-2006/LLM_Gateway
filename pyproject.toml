@@ -9,13 +9,21 @@ dependencies = [
     "fastapi>=0.165.1",
     "httpx==0.29.0",
     "litellm==1.112.1",
+    "opentelemetry-api>=1.46,<2",
+    "opentelemetry-sdk==1.46.0",
+    "prometheus-client>=0.22,<1",
     "pydantic>=2,<3",
     "pydantic-settings>=2,<3",
+    "redis>=7,<8",
     "sqlalchemy[asyncio]>=2.0,<2.1",
     "uvicorn",
 ]
 
 [dependency-groups]
+bench = [
+    "locust==2.46.6",
+    "psutil==7.2.2",
+]
 dev = ["httpx2", "openai==3.63.0", "pytest"]
 
 [build-system]

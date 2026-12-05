@@ -20,6 +20,7 @@ htmlcov/
 
 # Local caches and temporary files
 .cache/
+/.uv-cache/
 tokenizer_cache/
 tmp/
 *.log

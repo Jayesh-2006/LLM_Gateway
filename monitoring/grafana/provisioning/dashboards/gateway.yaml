@@ -1,0 +1,9 @@
+apiVersion: 1
+
+providers:
+  - name: Gateway
+    type: file
+    updateIntervalSeconds: 15
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

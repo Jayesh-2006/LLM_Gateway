@@ -21,6 +21,8 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 litellm.suppress_debug_info = True
 _MAX_UPSTREAM_BYTES = 1024 * 1024
+_MAX_REPORTED_TOKENS = 2**31 - 1
+_ERROR_USAGE_TIMEOUT_SECONDS = 0.1
 _FINISH_REASONS = {"stop", "length"}
 _USAGE_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
 _GEMINI_USAGE_KEYS = ("promptTokenCount", "candidatesTokenCount", "totalTokenCount")
@@ -31,6 +33,7 @@ class AttemptObservation:
     dispatched: bool = False
     usage: dict[str, int] | None = None
     disconnected: asyncio.Event | None = None
+    raw_status: int | None = None
 
 
 class UpstreamError(Exception):
@@ -71,10 +74,26 @@ def _read_usage(payload: object, gemini: bool) -> dict[str, int] | None:
     raw_usage = payload.get("usageMetadata" if gemini else "usage")
     keys = _GEMINI_USAGE_KEYS if gemini else _USAGE_KEYS
     if not isinstance(raw_usage, dict) or any(
-        type(raw_usage.get(key)) is not int or raw_usage[key] < 0 for key in keys
+        type(raw_usage.get(key)) is not int or not 0 <= raw_usage[key] <= _MAX_REPORTED_TOKENS
+        for key in keys
     ):
         return None
     return {name: raw_usage[key] for name, key in zip(_USAGE_KEYS, keys, strict=True)}
+
+
+async def _read_json(response: httpx.Response) -> tuple[object, bytes]:
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        raise _invalid_response()
+
+    body = bytearray()
+    async for chunk in response.aiter_raw():
+        if len(body) + len(chunk) > _MAX_UPSTREAM_BYTES:
+            raise _invalid_response()
+        body.extend(chunk)
+    try:
+        return json.loads(body), bytes(body)
+    except (ValueError, RecursionError):
+        raise _invalid_response() from None
 
 
 def _validate_wire_completion(
@@ -169,7 +188,17 @@ class _OneDispatchTransport(httpx.AsyncHTTPTransport):
             request.headers["X-Attempt-ID"] = self.attempt_id
         self.observation.dispatched = True
         response = await super().handle_async_request(request)
+        self.observation.raw_status = response.status_code
         try:
+            media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if response.status_code >= 400 and media_type == "application/json":
+                # Read only the usage fields. Keep classification based on the raw status.
+                try:
+                    async with asyncio.timeout(_ERROR_USAGE_TIMEOUT_SECONDS):
+                        payload, _ = await _read_json(response)
+                        self.observation.usage = _read_usage(payload, self.gemini)
+                except (UpstreamError, httpx.RequestError, TimeoutError):
+                    pass
             if response.status_code == 429:
                 raise UpstreamError(
                     429, "upstream_rate_limited", "The upstream rate limit was reached.",
@@ -189,22 +218,11 @@ class _OneDispatchTransport(httpx.AsyncHTTPTransport):
                         outcome="explicit_rejection",
                     )
                 raise UpstreamError(502, "upstream_error", "The upstream request failed.")
-            if response.headers.get("content-encoding", "identity").lower() != "identity":
-                raise _invalid_response()
-
-            body = bytearray()
-            async for chunk in response.aiter_raw():
-                if len(body) + len(chunk) > _MAX_UPSTREAM_BYTES:
-                    raise _invalid_response()
-                body.extend(chunk)
-            try:
-                payload = json.loads(body)
-            except (ValueError, RecursionError):
-                raise _invalid_response() from None
+            payload, body = await _read_json(response)
             self.observation.usage = _read_usage(payload, self.gemini)
             _validate_wire_completion(payload, self.gemini, self.observation.usage)
 
-            return httpx.Response(200, headers=response.headers, content=bytes(body))
+            return httpx.Response(200, headers=response.headers, content=body)
         finally:
             await response.aclose()
 

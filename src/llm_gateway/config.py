@@ -1,4 +1,6 @@
-from typing import Annotated
+import re
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from pydantic import (
     AfterValidator,
@@ -28,12 +30,20 @@ LocalUpstreamURL = Annotated[HttpUrl, AfterValidator(_local_upstream_only)]
 TimeoutSeconds = Annotated[float, Field(gt=0, le=120)]
 
 
+class Pricing(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    input_microusd_per_million: Annotated[int, Field(strict=True, ge=0, le=10**9)]
+    output_microusd_per_million: Annotated[int, Field(strict=True, ge=0, le=10**9)]
+
+
 class Deployment(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     name: Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")]
     model: UpstreamModel
     base_url: LocalUpstreamURL
+    unbilled_statuses: frozenset[Literal[429, 503]] = frozenset()
 
 
 class Settings(BaseSettings):
@@ -59,6 +69,30 @@ class Settings(BaseSettings):
     max_attempts: Annotated[int, Field(ge=1)] = 2
     total_timeout_seconds: TimeoutSeconds = 20.0
     database_url: SecretStr | None = None
+    redis_url: SecretStr = SecretStr("redis://127.0.0.1:6379/0")
+    pricing: dict[UpstreamModel, Pricing] = Field(default_factory=dict)
+    trace_exporter: Literal["off", "console"] = "off"
+
+    @field_validator("redis_url")
+    @classmethod
+    def validate_redis_url(cls, url: SecretStr) -> SecretStr:
+        raw = url.get_secret_value()
+        try:
+            parsed = urlsplit(raw)
+            port = parsed.port
+        except ValueError:
+            raise ValueError("Use a valid Redis URL") from None
+        if (
+            parsed.scheme not in {"redis", "rediss"}
+            or not parsed.hostname
+            or port == 0
+            or any(character.isspace() for character in raw)
+            or "?" in raw
+            or "#" in raw
+            or not re.fullmatch(r"(?:/[0-9]*)?", parsed.path)
+        ):
+            raise ValueError("Use a redis:// or rediss:// URL with a host and optional database number")
+        return url
 
     @field_validator("deployments")
     @classmethod

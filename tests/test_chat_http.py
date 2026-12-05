@@ -10,6 +10,7 @@ import uvicorn
 from openai import OpenAI, RateLimitError
 from pydantic import ValidationError
 
+from llm_gateway.auth import AuthenticatedClient, authenticate_client
 from llm_gateway.config import Settings
 from llm_gateway.main import create_app
 from mock_upstream import RAW_UPSTREAM_SECRET, mock_upstream
@@ -21,13 +22,21 @@ CHAT = {
 }
 
 
+def regression_app(monkeypatch):
+    app = create_app()
+    # Provider regressions exercise the gateway after client admission.
+    app.dependency_overrides[authenticate_client] = lambda: AuthenticatedClient(id=1, rpm=60, burst=10)
+    monkeypatch.setattr("llm_gateway.main.Accounting", lambda *_args: None)
+    return app
+
+
 @contextmanager
-def serve_gateway():
+def serve_gateway(app):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
         server = uvicorn.Server(
-            uvicorn.Config(create_app(), log_config=None, access_log=False, ws="none")
+            uvicorn.Config(app, log_config=None, access_log=False, ws="none")
         )
         worker = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         worker.start()
@@ -44,7 +53,7 @@ def serve_gateway():
 
 
 @pytest.fixture
-def gateway(monkeypatch):
+def gateway(monkeypatch, allow_rate_limit):
     @contextmanager
     def start(case="success", *, timeout=10.0, model="groq/gateway-mock", alias="gateway-default"):
         with mock_upstream() as upstream, monkeypatch.context() as env:
@@ -52,7 +61,7 @@ def gateway(monkeypatch):
             env.setenv("LLM_GATEWAY_UPSTREAM_MODEL", model)
             env.setenv("LLM_GATEWAY_UPSTREAM_BASE_URL", upstream.base_url(case))
             env.setenv("LLM_GATEWAY_UPSTREAM_TIMEOUT_SECONDS", str(timeout))
-            with serve_gateway() as base_url:
+            with serve_gateway(regression_app(env)) as base_url:
                 yield base_url, upstream
 
     return start

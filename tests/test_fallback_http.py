@@ -7,7 +7,7 @@ import pytest
 from openai import OpenAI
 
 from mock_upstream import MOCK_CONTENT, RAW_UPSTREAM_SECRET, mock_upstream
-from test_chat_http import CHAT, serve_gateway
+from test_chat_http import CHAT, regression_app, serve_gateway
 
 
 GROQ = "groq/llama-3.1-8b-instant"
@@ -15,7 +15,7 @@ GEMINI = "gemini/gemini-2.5-flash"
 
 
 @pytest.fixture
-def pooled_gateway(monkeypatch):
+def pooled_gateway(monkeypatch, allow_rate_limit):
     @contextmanager
     def start(*deployments, max_attempts=None, timeout=10):
         with mock_upstream() as upstream, monkeypatch.context() as env:
@@ -39,7 +39,7 @@ def pooled_gateway(monkeypatch):
                     ]
                 ),
             )
-            with serve_gateway() as base_url:
+            with serve_gateway(regression_app(env)) as base_url:
                 yield base_url, upstream
 
     return start

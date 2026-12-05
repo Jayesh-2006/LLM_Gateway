@@ -18,6 +18,8 @@ MOCK_CONTENT = "Hello from the local mock."
 _HTTP_FAILURES = {
     "throttle": 429,
     "unavailable": 503,
+    "unavailable-with-usage": 503,
+    "unavailable-hung-body": 503,
     "bad-request": 400,
     "server-error": 500,
     "redirect": 307,
@@ -94,6 +96,10 @@ def _groq_reply(case):
     }
     if case != "missing-usage":
         reply["usage"] = {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+    if case == "excess-usage":
+        reply["usage"] = {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+    if case == "mismatched-usage-total":
+        reply["usage"] = {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 8}
     if case == "malformed-shape":
         del reply["id"]
         del reply["choices"][0]["message"]["role"]
@@ -144,6 +150,8 @@ class MockRequestHandler(BaseHTTPRequestHandler):
         status = _HTTP_FAILURES.get(case, 200)
         if status != 200:
             payload = {"error": {"code": status, "message": RAW_UPSTREAM_SECRET}}
+            if case == "unavailable-with-usage":
+                payload["usage"] = {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
         elif ":generateContent" in self.path:
             payload = _gemini_reply(case, request)
         else:
@@ -152,11 +160,11 @@ class MockRequestHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload).encode("utf-8")
         if case == "malformed-json":
             body = b"{unparseable: " + RAW_UPSTREAM_SECRET.encode()
-        self._send(status, body)
-        if case == "keepalive":
+        self._send(status, body, headers_only=(case == "unavailable-hung-body"))
+        if case in {"keepalive", "unavailable-hung-body"}:
             self._wait_for_disconnect(case)
 
-    def _send(self, status, body):
+    def _send(self, status, body, *, headers_only=False):
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -166,7 +174,8 @@ class MockRequestHandler(BaseHTTPRequestHandler):
             if status == 429:
                 self.send_header("Retry-After", "1")
             self.end_headers()
-            self.wfile.write(body)
+            if not headers_only:
+                self.wfile.write(body)
         except ConnectionError:
             pass
 
