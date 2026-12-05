@@ -35,3 +35,6 @@ Thumbs.db
 *.db
 *.sqlite3
 
+docs/
+KICKOFF_PROMPT.md
+AGENTS.md
