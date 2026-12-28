@@ -1,21 +1,30 @@
 """HTTP entry point for authenticated, budgeted chat completions."""
 
+import asyncio
+import json
+import logging
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
+from prometheus_fastapi_instrumentator import Instrumentator
+from sqlalchemy import func, select
 from starlette.requests import ClientDisconnect
 
 from .config import Settings
 from .contracts import ApiError, ChatRequest, ErrorResponse, MAX_BODY_BYTES
+from .observability.metrics import GatewayMetrics
 from .providers.adapter import UpstreamError, create_upstream_transport
 from .providers.routing import complete_chat
 from .security.auth import AuthenticatedClient, AuthenticationError, authenticate_client
 from .security.rate_limit import TokenBucket, create_redis, enforce_rate_limit
 from .storage.accounting import Accounting, BudgetError
 from .storage.database import create_database_engine, create_session_factory
+from .storage.models import UsageAttempt
+
+logger = logging.getLogger("uvicorn.error")
 
 
 def error_response(
@@ -53,6 +62,7 @@ async def read_chat(request: Request) -> ChatRequest:
 
 def create_app() -> FastAPI:
     settings = Settings()
+    metrics = GatewayMetrics()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -73,15 +83,26 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
         telemetry={"tracing": False, "metrics": False, "logs": False},
     )
+    Instrumentator(
+        registry=metrics.registry, should_ignore_untemplated=True, excluded_handlers=["/metrics"],
+    ).instrument(app).expose(app, include_in_schema=False)
 
     @app.middleware("http")
     async def identify_request(request: Request, call_next):
         request.state.request_id = uuid4().hex
         try:
+            if request.url.path == "/metrics" and app.state.sessions is not None:
+                async with asyncio.timeout(2), app.state.sessions() as session:
+                    count = await session.scalar(
+                        select(func.count()).select_from(UsageAttempt)
+                        .where(UsageAttempt.state.in_(("pending", "unresolved")))
+                    )
+                    metrics.holds.set(count)
             response = await call_next(request)
         except Exception:
             return error_response(request, 500, "internal_error", "An internal gateway error occurred.")
         response.headers["X-Request-ID"] = request.state.request_id
+        logger.info(json.dumps({"request_id": request.state.request_id, "status": response.status_code}))
         return response
 
     @app.exception_handler(AuthenticationError)
@@ -111,6 +132,7 @@ def create_app() -> FastAPI:
             await enforce_rate_limit(request.app.state.rate_limiter, client)
         except HTTPException as error:
             if error.status_code == 429:
+                metrics.record_rejection("client_rate_limited")
                 return error_response(
                     request, 429, "client_rate_limited", "The client request rate limit was reached.",
                     retry_after=int(error.headers["Retry-After"]),
@@ -122,8 +144,10 @@ def create_app() -> FastAPI:
                 settings=settings, body=body, transport=request.app.state.upstream_transport,
                 accounting=Accounting(request.app.state.sessions, client.id, request_id),
                 disconnected=request.is_disconnected,
+                metrics=metrics,
             )
         except (UpstreamError, BudgetError) as error:
+            metrics.record_rejection(error.code)
             return error_response(request, error.status_code, error.code, error.message)
         return result
 

@@ -7,6 +7,7 @@ from httpx import AsyncBaseTransport
 
 from ..config import Settings
 from ..contracts import ChatRequest
+from ..observability.metrics import GatewayMetrics
 from ..storage.accounting import Accounting
 from .adapter import AttemptObservation, UpstreamError, complete
 
@@ -18,6 +19,7 @@ async def complete_chat(
     accounting: Accounting,
     transport: AsyncBaseTransport,
     disconnected: Callable[[], Awaitable[bool]],
+    metrics: GatewayMetrics | None = None,
 ) -> dict:
     pool = settings.resolve_alias(body.model, accounting.client_id)[:settings.max_attempts]
     if not pool:
@@ -26,6 +28,7 @@ async def complete_chat(
     loop = asyncio.get_running_loop()
     expires_at = loop.time() + settings.total_timeout_seconds
     deadline = asyncio.timeout_at(expires_at)
+    fallback_reason = None
     try:
         async with deadline:
             for ordinal, deployment in enumerate(pool, start=1):
@@ -35,9 +38,12 @@ async def complete_chat(
                 observation = AttemptObservation(
                     request_id=accounting.request_id, attempt_id=attempt_id, disconnected=disconnected,
                 )
-                reservation = await accounting.reserve(
-                    deployment, settings.pricing.get(deployment.model), body, attempt_id=attempt_id,
-                )
+                price = settings.pricing.get(deployment.model)
+                if deployment.live and not settings.hosted_enabled:
+                    raise UpstreamError(503, "hosted_disabled", "Hosted requests are disabled.")
+                if deployment.live and price is None:
+                    raise UpstreamError(503, "budget_unpriceable", "The deployment has no configured price.")
+                reservation = await accounting.reserve(deployment, price, body, attempt_id=attempt_id)
                 outcome = "not_dispatched"
                 error_code = "internal_error"
                 try:
@@ -47,6 +53,7 @@ async def complete_chat(
                     result = await complete(
                         deployment, body, timeout=min(settings.upstream_timeout_seconds, remaining),
                         transport=transport, observation=observation,
+                        hosted_enabled=settings.hosted_enabled,
                     )
                     outcome = "success"
                     error_code = None
@@ -68,6 +75,10 @@ async def complete_chat(
                         outcome = "ambiguous"
                     raise
                 finally:
+                    if metrics is not None and observation.dispatched:
+                        metrics.record_attempt(
+                            provider=deployment.provider, outcome=outcome, fallback_reason=fallback_reason,
+                        )
                     # Settlement has its own database timeout. A failed commit leaves a durable hold.
                     settlement = asyncio.create_task(accounting.settle(
                         reservation, dispatched=observation.dispatched, usage=observation.usage,
@@ -78,10 +89,13 @@ async def complete_chat(
                         ),
                     ))
                     try:
-                        await asyncio.shield(settlement)
+                        receipt = await asyncio.shield(settlement)
                     except asyncio.CancelledError:
                         await asyncio.gather(settlement, return_exceptions=True)
                         raise
+                    if metrics is not None and receipt is not None:
+                        metrics.record_usage(receipt.usage, receipt.cost_picousd)
+                fallback_reason = error_code
     except TimeoutError:
         raise UpstreamError(504, "upstream_timeout", "The upstream request timed out.") from None
     raise AssertionError("Routing ended without a result.")

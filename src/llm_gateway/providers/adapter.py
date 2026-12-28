@@ -310,9 +310,11 @@ async def complete(
     timeout: float,
     transport: httpx.AsyncBaseTransport,
     observation: AttemptObservation | None = None,
+    hosted_enabled: bool = False,
 ) -> dict:
-    # Hosted dispatch remains disabled until explicitly approved.
-    if deployment.live and type(transport) is not httpx.MockTransport:
+    if deployment.live and type(transport) is not httpx.MockTransport and not (
+        hosted_enabled and observation is not None and observation.attempt_id
+    ):
         raise UpstreamError(503, "hosted_disabled", "Hosted requests are disabled.", outcome="not_dispatched")
     key = deployment.api_key()
     if key is None:

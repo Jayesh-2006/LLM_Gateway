@@ -44,7 +44,9 @@ def gateway(postgres_settings, redis_url, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("case", ["unavailable", "throttle"])
-def test_fallback_is_one_client_request(gateway, case):
+def test_fallback_is_one_client_request(gateway, case, monkeypatch):
+    monkeypatch.setenv("LLM_GATEWAY_TOTAL_TIMEOUT_SECONDS", "90")
+    monkeypatch.setenv("LLM_GATEWAY_UPSTREAM_TIMEOUT_SECONDS", "60")
     with mock_upstream() as upstream, gateway(upstream, case, burst=2) as client:
         for _ in range(2):
             response = client.post(CHAT_PATH, json=CHAT)
@@ -59,6 +61,17 @@ def test_fallback_is_one_client_request(gateway, case):
         assert rejected.json()["error"]["code"] == "client_rate_limited"
         assert 0 < int(rejected.headers["retry-after"]) <= 60
         assert len(upstream.posts()) == 4
+        scrape = client.get("/metrics")
+        assert scrape.status_code == 200
+        assert 'handler="/v1/chat/completions"' in scrape.text
+        assert 'llm_gateway_upstream_attempts_total{outcome="success",provider="gemini"} 2.0' in scrape.text
+        assert "llm_gateway_rate_limit_rejections_total 1.0" in scrape.text
+        assert 'llm_gateway_tokens_total{direction="output"} 4.0' in scrape.text
+        assert "llm_gateway_recorded_cost_usd_total 4e-06" in scrape.text
+        assert "llm_gateway_unresolved_holds " in scrape.text
+        assert "llm_gateway_fallbacks_total" in scrape.text
+        assert client.headers["authorization"].split()[-1] not in scrape.text
+        assert CHAT["messages"][0]["content"] not in scrape.text
 
 
 @pytest.mark.parametrize("case, status, code", [

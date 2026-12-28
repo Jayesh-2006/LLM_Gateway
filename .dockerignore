@@ -1,0 +1,14 @@
+**
+!pyproject.toml
+!uv.lock
+!src/
+!src/**
+!alembic.ini
+!migrations/
+!migrations/**
+!tests/
+!tests/mock_upstream.py
+**/.env
+**/.env.*
+**/__pycache__/
+**/*.pyc

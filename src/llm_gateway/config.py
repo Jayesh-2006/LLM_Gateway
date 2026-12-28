@@ -129,6 +129,7 @@ class Settings(BaseSettings):
     model_aliases: dict[AliasName, ModelAlias] | None = None
     max_attempts: Annotated[int, Field(ge=1)] = 2
     total_timeout_seconds: TimeoutSeconds = 20.0
+    hosted_enabled: bool = False
     database_url: SecretStr | None = None
     redis_url: SecretStr = SecretStr("redis://127.0.0.1:6379/0")
     pricing: dict[UpstreamModel, Pricing] = Field(default_factory=dict)
