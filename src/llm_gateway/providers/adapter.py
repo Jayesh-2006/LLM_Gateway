@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -25,6 +26,10 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 litellm.suppress_debug_info = True
 _MAX_UPSTREAM_BYTES = 1024 * 1024
+_MAX_REPORTED_TOKENS = 2**31 - 1
+_ERROR_USAGE_TIMEOUT_SECONDS = 0.1
+_USAGE_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
+_GEMINI_USAGE_KEYS = ("promptTokenCount", "candidatesTokenCount", "totalTokenCount")
 
 
 def create_upstream_transport() -> httpx.AsyncHTTPTransport:
@@ -39,7 +44,12 @@ def create_upstream_transport() -> httpx.AsyncHTTPTransport:
 @dataclass
 class AttemptObservation:
     dispatched: bool = False
-    disconnected: asyncio.Event | None = None
+    usage: dict[str, int] | None = None
+    priceable: bool = True
+    usage_present: bool = False
+    request_id: str | None = None
+    attempt_id: str | None = None
+    disconnected: Callable[[], Awaitable[bool]] | None = None
     raw_status: int | None = None
 
 
@@ -73,6 +83,65 @@ def _connection_error() -> UpstreamError:
     return UpstreamError(502, "upstream_connection_error", "The upstream connection failed.")
 
 
+def _token_count(value: object) -> bool:
+    return type(value) is int and 0 <= value <= _MAX_REPORTED_TOKENS
+
+
+def _read_usage(payload: object, provider: str, observation: AttemptObservation) -> dict[str, int] | None:
+    if not isinstance(payload, dict):
+        return None
+    usage_key = "usageMetadata" if provider == "gemini" else "usage"
+    raw_usage = payload.get(usage_key)
+    observation.usage_present = usage_key in payload
+    if not isinstance(raw_usage, dict):
+        return None
+    if provider == "anthropic":
+        keys = ("input_tokens", "output_tokens")
+        cache = [raw_usage.get(key) for key in ("cache_creation_input_tokens", "cache_read_input_tokens")]
+        if not all(_token_count(raw_usage.get(key)) for key in keys):
+            return None
+        if any(value is not None and not _token_count(value) for value in cache):
+            return None
+        cached = sum(value for value in cache if value is not None)
+        input_tokens = raw_usage["input_tokens"] + cached
+        output_tokens = raw_usage["output_tokens"]
+        if not _token_count(input_tokens + output_tokens):
+            return None
+        cache_creation = raw_usage.get("cache_creation")
+        reported_writes = isinstance(cache_creation, dict) and any(cache_creation.values())
+        observation.priceable = (
+            not (cached or reported_writes or raw_usage.get("server_tool_use"))
+            and raw_usage.get("service_tier") in (None, "standard")
+            and raw_usage.get("speed") in (None, "standard")
+            and raw_usage.get("inference_geo") in (None, "global")
+        )
+        return dict(zip(_USAGE_KEYS, (input_tokens, output_tokens, input_tokens + output_tokens), strict=True))
+    if provider == "gemini":
+        keys = _GEMINI_USAGE_KEYS
+        observation.priceable = not any(
+            raw_usage.get(key, 0) != 0 for key in ("cachedContentTokenCount", "thoughtsTokenCount", "toolUsePromptTokenCount")
+        )
+    else:
+        keys = _USAGE_KEYS
+        # Prompt-cache, audio and speculation can use different provider price classes.
+        standard_tiers = (None, "default", "on_demand") if provider == "groq" else (None, "default")
+        observation.priceable = payload.get("service_tier") in standard_tiers
+        if any(raw_usage.get(key) for key in (
+            "cached_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
+        )):
+            observation.priceable = False
+        for detail_key in ("prompt_tokens_details", "completion_tokens_details"):
+            detail = raw_usage.get(detail_key)
+            if detail is not None and (
+                not isinstance(detail, dict)
+                or any(value != 0 for key, value in detail.items() if key != "reasoning_tokens")
+            ):
+                observation.priceable = False
+    if any(not _token_count(raw_usage.get(key)) for key in keys):
+        return None
+    return dict(zip(_USAGE_KEYS, (raw_usage[key] for key in keys), strict=True))
+
+
 async def _read_json(response: httpx.Response) -> tuple[object, bytes]:
     if response.headers.get("content-encoding", "identity").lower() != "identity":
         raise _invalid_response()
@@ -91,12 +160,14 @@ async def _read_json(response: httpx.Response) -> tuple[object, bytes]:
 class _OneDispatchTransport(httpx.AsyncBaseTransport):
     """A single SDK call's dispatch guard over a borrowed transport."""
 
-    def __init__(self, deployment: Deployment, upstream: httpx.AsyncBaseTransport):
+    def __init__(
+        self, deployment: Deployment, upstream: httpx.AsyncBaseTransport, observation: AttemptObservation,
+    ):
         self.upstream = upstream
         self.origin = httpx.URL(str(deployment.base_url).rstrip("/"))
         self.provider = deployment.provider
         self.model_name = deployment.model.split("/", 1)[1]
-        self.observation = AttemptObservation()
+        self.observation = observation
         self.error: UpstreamError | None = None
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -115,8 +186,8 @@ class _OneDispatchTransport(httpx.AsyncBaseTransport):
             raise self.error from None
 
     async def _dispatch(self, request: httpx.Request) -> httpx.Response:
-        if self.observation.disconnected is not None and self.observation.disconnected.is_set():
-            raise asyncio.CancelledError
+        if self.observation.disconnected is not None and await self.observation.disconnected():
+            raise UpstreamError(499, "client_cancelled", "The client disconnected.", outcome="not_dispatched")
         if (
             self.observation.dispatched
             or request.method != "POST"
@@ -137,14 +208,56 @@ class _OneDispatchTransport(httpx.AsyncBaseTransport):
                 raise _invalid_response()
 
         request.headers["accept-encoding"] = "identity"
+        if self.observation.request_id is not None:
+            request.headers["X-Request-ID"] = self.observation.request_id
+        if self.observation.attempt_id is not None:
+            request.headers["X-Attempt-ID"] = self.observation.attempt_id
         self.observation.dispatched = True
         response = await self.upstream.handle_async_request(request)
         self.observation.raw_status = response.status_code
         try:
+            media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if response.status_code >= 400 and media_type == "application/json":
+                # Read only the usage fields. Keep classification based on the raw status.
+                try:
+                    async with asyncio.timeout(_ERROR_USAGE_TIMEOUT_SECONDS):
+                        payload, _ = await _read_json(response)
+                        self.observation.usage = _read_usage(payload, self.provider, self.observation)
+                except (UpstreamError, httpx.RequestError, TimeoutError):
+                    self.observation.usage_present = True
+            if response.status_code == 429:
+                raise UpstreamError(
+                    429, "upstream_rate_limited", "The upstream rate limit was reached.",
+                    outcome="explicit_rejection", fallback_eligible=True,
+                )
+            if response.status_code == 503:
+                raise UpstreamError(
+                    503, "upstream_unavailable", "The upstream is unavailable.",
+                    outcome="explicit_rejection", fallback_eligible=True,
+                )
+            if 300 <= response.status_code < 400:
+                raise _invalid_response()
             if response.status_code != 200:
+                if 400 <= response.status_code < 500 and response.status_code != 408:
+                    raise UpstreamError(
+                        502, "upstream_error", "The upstream rejected the request.",
+                        outcome="explicit_rejection",
+                    )
                 raise UpstreamError(502, "upstream_error", "The upstream request failed.")
             payload, body = await _read_json(response)
+            self.observation.usage = _read_usage(payload, self.provider, self.observation)
             if not isinstance(payload, dict) or "error" in payload:
+                raise _invalid_response()
+            choices = payload.get("candidates" if self.provider == "gemini" else "choices")
+            if self.provider != "anthropic" and (
+                not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict)
+            ):
+                raise _invalid_response()
+            if self.provider not in {"anthropic", "gemini"} and (
+                not payload.get("id") or payload.get("object") != "chat.completion"
+                or not choices[0].get("finish_reason") or not isinstance(choices[0].get("message"), dict)
+                or choices[0]["message"].get("role") != "assistant"
+            ):
                 raise _invalid_response()
             return httpx.Response(200, headers=response.headers, content=body)
         finally:
@@ -196,8 +309,9 @@ async def complete(
     *,
     timeout: float,
     transport: httpx.AsyncBaseTransport,
+    observation: AttemptObservation | None = None,
 ) -> dict:
-    # Only in-memory fixtures can exercise hosted deployments before accounting is wired in.
+    # Hosted dispatch remains disabled until explicitly approved.
     if deployment.live and type(transport) is not httpx.MockTransport:
         raise UpstreamError(503, "hosted_disabled", "Hosted requests are disabled.", outcome="not_dispatched")
     key = deployment.api_key()
@@ -215,7 +329,7 @@ async def complete(
     if not supported or options.keys() - {"messages"} - set(supported):
         raise ValueError("Unsupported generation parameter.")
 
-    guard = _OneDispatchTransport(deployment, transport)
+    guard = _OneDispatchTransport(deployment, transport, observation or AttemptObservation())
     base_url = str(deployment.base_url).rstrip("/")
     if deployment.provider == "openai":
         client = AsyncOpenAI(
@@ -242,9 +356,14 @@ async def complete(
             )
         if guard.error is not None or not guard.observation.dispatched:
             raise guard.error or _invalid_response()
-        return _public_response(result, body.model)
+        public = _public_response(result, body.model)
+        if guard.observation.usage is None:
+            public["usage"] = None
+        return public
     except Exception as exc:
         error = guard.error
+        if error is None and isinstance(exc, litellm.UnsupportedParamsError):
+            raise ValueError("Unsupported generation parameter.") from None
         if error is None:
             error = _timeout() if isinstance(exc, (TimeoutError, litellm.Timeout)) else _invalid_response()
         if not guard.observation.dispatched:

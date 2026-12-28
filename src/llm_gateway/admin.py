@@ -5,7 +5,7 @@ import asyncio
 import json
 import re
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 from asyncpg import InterfaceError, PostgresError
 from pydantic_settings import SettingsError
@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .storage.accounting import current_budget_period, reconcile_attempt, usage_attempts, usage_summary
 from .security.auth import generate_api_key, hash_api_key
 from .config import Settings
 from .storage.database import create_database_engine, create_session_factory
@@ -61,6 +62,25 @@ def _budget(value: str) -> int | None:
     return None if value == "unlimited" else _usd(value)
 
 
+def _period(value: str) -> date:
+    try:
+        return date.fromisoformat(value + "-01")
+    except ValueError:
+        raise argparse.ArgumentTypeError("Use a UTC month in YYYY-MM format.") from None
+
+
+def _request_id(value: str) -> str:
+    if not re.fullmatch(r"[a-f0-9]{32}", value):
+        raise argparse.ArgumentTypeError("Use the 32-character gateway request ID.")
+    return value
+
+
+def _attempt_id(value: str) -> str:
+    if not re.fullmatch(r"[a-f0-9]{32}-[1-9][0-9]{0,14}", value):
+        raise argparse.ArgumentTypeError("Use the attempt ID reported by the usage command.")
+    return value
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -83,6 +103,16 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     budget = commands.add_parser("set-budget", help="Set a client's UTC monthly budget")
     budget.add_argument("client_id", type=_record_id)
     budget.add_argument("--monthly-usd", type=_budget, required=True)
+    usage = commands.add_parser("usage", help="Show UTC monthly usage or the attempts for a request")
+    usage.add_argument("client_id", type=_record_id)
+    filters = usage.add_mutually_exclusive_group()
+    filters.add_argument("--month", type=_period)
+    filters.add_argument("--request-id", type=_request_id)
+    reconcile = commands.add_parser("reconcile-attempt", help="Record a verified cost for an unresolved attempt")
+    reconcile.add_argument("client_id", type=_record_id)
+    reconcile.add_argument("attempt_id", type=_attempt_id)
+    reconcile.add_argument("--cost-usd", type=_usd, required=True)
+    reconcile.add_argument("--reason", required=True)
     args = parser.parse_args(argv)
     if args.command in {"create-client", "set-rate-limit"}:
         if not 1 <= args.rpm <= MAX_RATE_LIMIT_RPM or not 1 <= args.burst <= MAX_RATE_LIMIT_BURST:
@@ -124,6 +154,23 @@ async def _apply_command(session: AsyncSession, args: argparse.Namespace) -> dic
         if key.revoked_at is None:
             key.revoked_at = datetime.now(UTC)
         return {"key_id": key.id, "revoked": True}
+
+    if args.command == "usage":
+        client = await session.get(Client, args.client_id)
+        if client is None:
+            raise AdminError("Client not found.")
+        if args.request_id is not None:
+            return await usage_attempts(session, args.client_id, args.request_id)
+        summary = await usage_summary(session, args.client_id, args.month or current_budget_period())
+        return {**summary, "monthly_budget_picousd": client.monthly_budget_picousd}
+
+    if args.command == "reconcile-attempt":
+        try:
+            return await reconcile_attempt(
+                session, args.client_id, args.attempt_id, args.cost_usd, args.reason,
+            )
+        except ValueError as error:
+            raise AdminError(str(error)) from None
 
     # Serialize client updates with key issuance and budget reservation.
     client = await session.get(Client, args.client_id, with_for_update=True)

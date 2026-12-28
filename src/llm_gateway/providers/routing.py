@@ -1,0 +1,87 @@
+"""Run ordered attempts with a committed reservation for each dispatch."""
+
+import asyncio
+from collections.abc import Awaitable, Callable
+
+from httpx import AsyncBaseTransport
+
+from ..config import Settings
+from ..contracts import ChatRequest
+from ..storage.accounting import Accounting
+from .adapter import AttemptObservation, UpstreamError, complete
+
+
+async def complete_chat(
+    *,
+    settings: Settings,
+    body: ChatRequest,
+    accounting: Accounting,
+    transport: AsyncBaseTransport,
+    disconnected: Callable[[], Awaitable[bool]],
+) -> dict:
+    pool = settings.resolve_alias(body.model, accounting.client_id)[:settings.max_attempts]
+    if not pool:
+        raise UpstreamError(404, "model_not_found", "The requested model alias is unknown.")
+
+    loop = asyncio.get_running_loop()
+    expires_at = loop.time() + settings.total_timeout_seconds
+    deadline = asyncio.timeout_at(expires_at)
+    try:
+        async with deadline:
+            for ordinal, deployment in enumerate(pool, start=1):
+                if await disconnected():
+                    raise UpstreamError(499, "client_cancelled", "The client disconnected.")
+                attempt_id = f"{accounting.request_id}-{ordinal}"
+                observation = AttemptObservation(
+                    request_id=accounting.request_id, attempt_id=attempt_id, disconnected=disconnected,
+                )
+                reservation = await accounting.reserve(
+                    deployment, settings.pricing.get(deployment.model), body, attempt_id=attempt_id,
+                )
+                outcome = "not_dispatched"
+                error_code = "internal_error"
+                try:
+                    remaining = expires_at - loop.time()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    result = await complete(
+                        deployment, body, timeout=min(settings.upstream_timeout_seconds, remaining),
+                        transport=transport, observation=observation,
+                    )
+                    outcome = "success"
+                    error_code = None
+                    return result
+                except UpstreamError as error:
+                    outcome, error_code = error.outcome, error.code
+                    if not error.fallback_eligible or ordinal == len(pool):
+                        raise
+                except ValueError:
+                    error_code = "invalid_request"
+                    raise UpstreamError(400, error_code, "Unsupported generation parameters.") from None
+                except (asyncio.CancelledError, TimeoutError):
+                    outcome = "ambiguous" if observation.dispatched else "not_dispatched"
+                    timed_out = deadline.expired() or loop.time() >= expires_at
+                    error_code = "upstream_timeout" if timed_out else "client_cancelled"
+                    raise
+                except Exception:
+                    if observation.dispatched:
+                        outcome = "ambiguous"
+                    raise
+                finally:
+                    # Settlement has its own database timeout. A failed commit leaves a durable hold.
+                    settlement = asyncio.create_task(accounting.settle(
+                        reservation, dispatched=observation.dispatched, usage=observation.usage,
+                        outcome=outcome, error_code=error_code, priceable=observation.priceable,
+                        confirmed_unbilled=(
+                            outcome == "explicit_rejection" and not observation.usage_present
+                            and observation.raw_status in deployment.unbilled_statuses
+                        ),
+                    ))
+                    try:
+                        await asyncio.shield(settlement)
+                    except asyncio.CancelledError:
+                        await asyncio.gather(settlement, return_exceptions=True)
+                        raise
+    except TimeoutError:
+        raise UpstreamError(504, "upstream_timeout", "The upstream request timed out.") from None
+    raise AssertionError("Routing ended without a result.")
