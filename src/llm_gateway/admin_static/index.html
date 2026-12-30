@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LLM Gateway Admin</title>
+  <link rel="stylesheet" href="/admin/assets/app.css">
+</head>
+<body>
+  <main id="loading-view" class="center-shell">
+    <div class="card auth-card">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true">GW</span>
+        <div>
+          <h1>LLM Gateway</h1>
+          <p class="muted">Administrator Console</p>
+        </div>
+      </div>
+      <p class="muted">Checking administrator session…</p>
+    </div>
+  </main>
+
+  <main id="login-view" class="center-shell hidden">
+    <div class="card auth-card">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true">GW</span>
+        <div>
+          <h1>LLM Gateway</h1>
+          <p class="muted">Administrator Console</p>
+        </div>
+      </div>
+      <div id="login-disabled" class="banner banner-warning hidden" role="status">
+        The administrator dashboard is disabled because <code>LLM_GATEWAY_ADMIN_TOKEN</code> is not configured on this gateway instance.
+      </div>
+      <div id="login-error" class="banner banner-error hidden" role="alert"></div>
+      <form id="login-form" novalidate>
+        <label for="admin-token-input">Administrator token</label>
+        <input id="admin-token-input" name="token" type="password" autocomplete="current-password" placeholder="Enter administrator token" required>
+        <button id="login-submit" type="submit" class="btn btn-primary btn-full">Sign in</button>
+      </form>
+      <p class="hint">Administrator authentication is separate from client API keys.</p>
+    </div>
+  </main>
+
+  <div id="app-view" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand-row sidebar-brand">
+        <span class="brand-mark" aria-hidden="true">GW</span>
+        <div>
+          <div class="brand-title">LLM Gateway</div>
+          <div class="brand-sub">Admin Console</div>
+        </div>
+      </div>
+      <nav class="nav" aria-label="Admin sections">
+        <button type="button" class="nav-link is-active" data-tab="overview">Overview</button>
+        <button type="button" class="nav-link" data-tab="clients">Clients</button>
+        <button type="button" class="nav-link" data-tab="keys">API Keys</button>
+        <button type="button" class="nav-link" data-tab="budgets">Budgets</button>
+        <button type="button" class="nav-link" data-tab="accounting">Accounting</button>
+        <button type="button" class="nav-link" data-tab="monitoring">Monitoring</button>
+      </nav>
+      <div class="sidebar-footer">
+        <button id="logout-btn" type="button" class="btn btn-ghost btn-full">Sign out</button>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div>
+          <h1 id="page-title">Overview</h1>
+          <p id="page-subtitle" class="muted">Monthly usage, budgets and reservations</p>
+        </div>
+        <div class="topbar-controls">
+          <label class="inline-field" for="month-input">
+            <span>Month (UTC)</span>
+            <input id="month-input" type="month">
+          </label>
+          <button id="refresh-btn" type="button" class="btn btn-secondary">Refresh</button>
+        </div>
+      </header>
+
+      <div id="status-banner" class="banner hidden" role="status"></div>
+
+      <section id="issued-key-banner" class="card key-banner hidden" aria-live="polite">
+        <div class="key-banner-head">
+          <div>
+            <h2>API key issued — shown once</h2>
+            <p class="muted" id="issued-key-meta">Copy and store this key now. It cannot be retrieved again.</p>
+          </div>
+          <button id="dismiss-key-btn" type="button" class="btn btn-secondary">Dismiss</button>
+        </div>
+        <div class="key-reveal-row">
+          <code id="issued-key-value" class="key-value"></code>
+          <button id="copy-key-btn" type="button" class="btn btn-primary">Copy key</button>
+        </div>
+      </section>
+
+      <main class="content">
+        <section id="tab-overview" class="tab-panel">
+          <div id="overview-kpis" class="kpi-grid"></div>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Client snapshot</h2>
+                <p class="muted">Per-client tokens, committed costs and outstanding reservations for the selected UTC month.</p>
+              </div>
+              <a id="overview-grafana-link" class="btn btn-secondary hidden" target="_blank" rel="noopener noreferrer">Open Grafana ↗</a>
+            </div>
+            <div id="overview-table-wrap" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <section id="tab-clients" class="tab-panel hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Create client</h2>
+                <p class="muted">Provision a new client with rate limits and an optional UTC monthly budget.</p>
+              </div>
+            </div>
+            <form id="create-client-form" class="form-grid" novalidate>
+              <div class="field field-wide">
+                <label for="client-name-input">Client name</label>
+                <input id="client-name-input" type="text" maxlength="128" placeholder="e.g. Acme Backend" required>
+              </div>
+              <div class="field">
+                <label for="client-rpm-input">Rate limit (RPM)</label>
+                <input id="client-rpm-input" type="number" min="1" max="60000" value="60" required>
+              </div>
+              <div class="field">
+                <label for="client-burst-input">Burst</label>
+                <input id="client-burst-input" type="number" min="1" max="10000" value="10" required>
+              </div>
+              <div class="field">
+                <label for="client-budget-input">Monthly budget (USD)</label>
+                <input id="client-budget-input" type="text" placeholder="unlimited">
+              </div>
+              <div class="field field-action">
+                <button type="submit" class="btn btn-primary">Create client</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Clients</h2>
+            </div>
+            <div id="clients-table-wrap" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <section id="tab-keys" class="tab-panel hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Issue API key</h2>
+                <p class="muted">Only the SHA-256 hash is stored. The plaintext key is displayed once upon issuance.</p>
+              </div>
+            </div>
+            <form id="issue-key-form" class="inline-form" novalidate>
+              <div class="field field-wide">
+                <label for="issue-client-select">Client</label>
+                <select id="issue-client-select" required></select>
+              </div>
+              <button id="issue-key-submit" type="submit" class="btn btn-primary">Issue API key</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>API keys</h2>
+                <p class="muted">Stored key hashes and plaintext secrets are never exposed.</p>
+              </div>
+            </div>
+            <div id="keys-table-wrap" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <section id="tab-budgets" class="tab-panel hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Client monthly budgets</h2>
+                <p class="muted">Enter a decimal USD amount (up to 12 decimal places, max 1000000) or <code>unlimited</code>. Budgets are reservation-based admission limits in UTC months.</p>
+              </div>
+            </div>
+            <div id="budgets-table-wrap" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <section id="tab-accounting" class="tab-panel hidden">
+          <div id="accounting-kpis" class="kpi-grid"></div>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Per-client accounting</h2>
+                <p class="muted">Authoritative PostgreSQL ledger totals. Pending and unresolved attempts hold budget until settled or reconciled via the admin CLI.</p>
+              </div>
+            </div>
+            <div id="accounting-table-wrap" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <section id="tab-monitoring" class="tab-panel hidden">
+          <div class="card monitoring-card">
+            <h2>Grafana Monitoring</h2>
+            <p class="muted">Throughput, latency, provider fallbacks, rejections and time-series metrics live in the existing Grafana dashboard. This console links directly to Grafana instead of recreating or embedding it.</p>
+            <div id="monitoring-configured" class="hidden">
+              <div class="monitoring-url-box">
+                <span class="label">Configured dashboard URL</span>
+                <code id="monitoring-url-text"></code>
+              </div>
+              <a id="monitoring-grafana-link" class="btn btn-primary" target="_blank" rel="noopener noreferrer">Open Grafana Dashboard ↗</a>
+            </div>
+            <div id="monitoring-unconfigured" class="banner banner-neutral hidden">
+              Grafana link is not configured. Set <code>LLM_GATEWAY_GRAFANA_URL</code> (for example <code>http://127.0.0.1:3000/d/llm-gateway/llm-gateway</code>) in your environment and restart the gateway.
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script src="/admin/assets/app.js"></script>
+</body>
+</html>

@@ -5,7 +5,8 @@ import json
 import logging
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from time import monotonic
 from typing import Literal
 
 import httpx
@@ -51,6 +52,31 @@ class AttemptObservation:
     attempt_id: str | None = None
     disconnected: Callable[[], Awaitable[bool]] | None = None
     raw_status: int | None = None
+    started_at: float = field(default_factory=monotonic)
+    handoff_ms: float | None = None
+    headers_ms: float | None = None
+    body_ms: float | None = None
+    sdk_ms: float | None = None
+
+    def elapsed_ms(self) -> float:
+        return round((monotonic() - self.started_at) * 1000, 3)
+
+    def timeout_details(self) -> dict:
+        # Milestones are cumulative from the start of the SDK call.
+        stage = "sdk_prepare"
+        if self.handoff_ms is not None:
+            stage = "response_headers"
+        if self.headers_ms is not None:
+            stage = "response_body"
+        if self.body_ms is not None:
+            stage = "sdk_normalization"
+        if self.sdk_ms is not None:
+            stage = "sdk_cleanup"
+        return {
+            "stage": stage, "elapsed_ms": self.elapsed_ms(),
+            "handoff_ms": self.handoff_ms, "headers_ms": self.headers_ms,
+            "body_ms": self.body_ms, "sdk_ms": self.sdk_ms,
+        }
 
 
 class UpstreamError(Exception):
@@ -142,7 +168,7 @@ def _read_usage(payload: object, provider: str, observation: AttemptObservation)
     return dict(zip(_USAGE_KEYS, (raw_usage[key] for key in keys), strict=True))
 
 
-async def _read_json(response: httpx.Response) -> tuple[object, bytes]:
+async def _read_json(response: httpx.Response, observation: AttemptObservation) -> tuple[object, bytes]:
     if response.headers.get("content-encoding", "identity").lower() != "identity":
         raise _invalid_response()
 
@@ -151,6 +177,7 @@ async def _read_json(response: httpx.Response) -> tuple[object, bytes]:
         if len(body) + len(chunk) > _MAX_UPSTREAM_BYTES:
             raise _invalid_response()
         body.extend(chunk)
+    observation.body_ms = observation.elapsed_ms()
     try:
         return json.loads(body), bytes(body)
     except (ValueError, RecursionError):
@@ -213,7 +240,9 @@ class _OneDispatchTransport(httpx.AsyncBaseTransport):
         if self.observation.attempt_id is not None:
             request.headers["X-Attempt-ID"] = self.observation.attempt_id
         self.observation.dispatched = True
+        self.observation.handoff_ms = self.observation.elapsed_ms()
         response = await self.upstream.handle_async_request(request)
+        self.observation.headers_ms = self.observation.elapsed_ms()
         self.observation.raw_status = response.status_code
         try:
             media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -221,7 +250,7 @@ class _OneDispatchTransport(httpx.AsyncBaseTransport):
                 # Read only the usage fields. Keep classification based on the raw status.
                 try:
                     async with asyncio.timeout(_ERROR_USAGE_TIMEOUT_SECONDS):
-                        payload, _ = await _read_json(response)
+                        payload, _ = await _read_json(response, self.observation)
                         self.observation.usage = _read_usage(payload, self.provider, self.observation)
                 except (UpstreamError, httpx.RequestError, TimeoutError):
                     self.observation.usage_present = True
@@ -244,7 +273,7 @@ class _OneDispatchTransport(httpx.AsyncBaseTransport):
                         outcome="explicit_rejection",
                     )
                 raise UpstreamError(502, "upstream_error", "The upstream request failed.")
-            payload, body = await _read_json(response)
+            payload, body = await _read_json(response, self.observation)
             self.observation.usage = _read_usage(payload, self.provider, self.observation)
             if not isinstance(payload, dict) or "error" in payload:
                 raise _invalid_response()
@@ -332,6 +361,7 @@ async def complete(
         raise ValueError("Unsupported generation parameter.")
 
     guard = _OneDispatchTransport(deployment, transport, observation or AttemptObservation())
+    guard.observation.started_at = monotonic()
     base_url = str(deployment.base_url).rstrip("/")
     if deployment.provider == "openai":
         client = AsyncOpenAI(
@@ -356,6 +386,7 @@ async def complete(
                 **options,
                 **{"no-log": True},
             )
+        guard.observation.sdk_ms = guard.observation.elapsed_ms()
         if guard.error is not None or not guard.observation.dispatched:
             raise guard.error or _invalid_response()
         public = _public_response(result, body.model)

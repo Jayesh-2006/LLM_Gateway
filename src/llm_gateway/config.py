@@ -133,6 +133,50 @@ class Settings(BaseSettings):
     database_url: SecretStr | None = None
     redis_url: SecretStr = SecretStr("redis://127.0.0.1:6379/0")
     pricing: dict[UpstreamModel, Pricing] = Field(default_factory=dict)
+    admin_token: SecretStr | None = None
+    admin_allow_remote: bool = False
+    admin_cookie_secure: bool = False
+    grafana_url: str | None = None
+
+    @field_validator("admin_token")
+    @classmethod
+    def validate_admin_token(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        raw = value.get_secret_value()
+        if not raw:
+            return None
+        if (
+            not 16 <= len(raw) <= 512
+            or not raw.isascii()
+            or any(c.isspace() or not c.isprintable() for c in raw)
+        ):
+            raise ValueError("Admin token must be 16 to 512 printable ASCII characters without whitespace")
+        return value
+
+    @field_validator("grafana_url")
+    @classmethod
+    def validate_grafana_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            parsed = urlsplit(cleaned)
+            port = parsed.port
+        except ValueError:
+            raise ValueError("Use a valid http:// or https:// Grafana URL") from None
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or port == 0
+            or parsed.username is not None
+            or parsed.password is not None
+            or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in cleaned)
+        ):
+            raise ValueError("Use an http:// or https:// Grafana URL without embedded credentials")
+        return cleaned
 
     @field_validator("redis_url")
     @classmethod

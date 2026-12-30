@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -11,6 +14,7 @@ from llm_gateway.config import Deployment, Settings
 from llm_gateway.contracts import ChatRequest, MAX_BODY_BYTES
 from llm_gateway.providers import adapter
 from llm_gateway.providers.adapter import UpstreamError, complete
+from llm_gateway.providers.routing import complete_chat
 
 MOCK_CONTENT = "Hello from the local mock."
 USAGE = {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
@@ -262,3 +266,68 @@ def test_gemini_function_round_trip():
     response = requests[1]["contents"][-1]["parts"][0]["function_response"]
     assert response["name"] == "weather"
     assert response["response"]["content"] == "Sunny"
+
+
+@pytest.mark.parametrize("stage", [
+    "sdk_prepare", "response_headers", "response_body", "sdk_normalization", "sdk_cleanup",
+])
+def test_timeout_diagnostics_are_credential_free(monkeypatch, caplog, stage):
+    deployment = setup_deployment("gemini/gemini-3.1-flash-lite", "http://127.0.0.1:9000/v1")
+    settings = Settings(
+        _env_file=None, deployments=[deployment], model_alias="alias",
+        upstream_timeout_seconds=0.1, total_timeout_seconds=0.2,
+    )
+    body = ChatRequest(model="alias", messages=CHAT)
+    account = SimpleNamespace(
+        client_id=1, request_id="a" * 32, reserve=AsyncMock(return_value="reservation"), settle=AsyncMock(),
+    )
+
+    class StalledBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"private":"response-secret"}'
+            await asyncio.Event().wait()
+
+    async def mock(request):
+        if stage == "response_headers":
+            raise httpx.ReadTimeout("raw-error-secret", request=request)
+        if stage == "response_body":
+            return httpx.Response(200, stream=StalledBody())
+        return wire_json(provider_reply("gemini"))
+
+    async def sdk(**kwargs):
+        if stage == "sdk_prepare":
+            await asyncio.Event().wait()
+        await kwargs["client"].client.post(
+            "http://127.0.0.1:9000/v1", headers={"Authorization": "Bearer fixture-secret"},
+        )
+        if stage == "sdk_cleanup":
+            return adapter.litellm.ModelResponse(**chat_reply(MOCK_CONTENT))
+        await asyncio.Event().wait()
+
+    async def stalled_close(self):
+        await asyncio.Event().wait()
+
+    if stage == "sdk_cleanup":
+        monkeypatch.setattr(adapter.AsyncHTTPHandler, "close", stalled_close)
+    monkeypatch.setattr(adapter.litellm, "acompletion", sdk)
+    with caplog.at_level(logging.WARNING, logger="uvicorn.error"), pytest.raises(UpstreamError) as caught:
+        asyncio.run(complete_chat(
+            settings=settings, body=body, accounting=account, transport=httpx.MockTransport(mock),
+            disconnected=AsyncMock(return_value=False),
+        ))
+    assert caught.value.status_code == 504
+    events = [json.loads(r.message) for r in caplog.records if r.name == "uvicorn.error"]
+    event, = events
+    assert event["event"] == "upstream_timeout" and event["stage"] == stage
+    assert event["request_id"] == account.request_id and event["attempt_id"] == account.request_id + "-1"
+    assert event["provider"] == "gemini"
+    milestones = [event[k] for k in ("handoff_ms", "headers_ms", "body_ms", "sdk_ms")]
+    completed = [ms for ms in milestones if ms is not None]
+    assert len(completed) == [
+        "sdk_prepare", "response_headers", "response_body", "sdk_normalization", "sdk_cleanup",
+    ].index(stage)
+    assert completed == sorted(completed) and all(0 <= ms <= event["elapsed_ms"] for ms in completed)
+    for value in ("fixture-secret", "response-secret", "raw-error-secret", CHAT[0]["content"], "loopback-only"):
+        assert value not in caplog.text
+    account.settle.assert_awaited_once()
+    assert account.settle.await_args.kwargs["dispatched"] == (stage != "sdk_prepare")

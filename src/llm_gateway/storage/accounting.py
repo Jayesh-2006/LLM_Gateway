@@ -55,10 +55,28 @@ def _estimate_cost(deployment: Deployment, body: ChatRequest, price: Pricing) ->
     )
 
 
-async def _usage_totals(session: AsyncSession, client_id: int, period: date) -> dict[str, int]:
+_USAGE_TOTAL_KEYS = (
+    "recorded_cost_picousd",
+    "reconciled_cost_picousd",
+    "reserved_picousd",
+    "unbounded_attempts",
+    "pending_attempts",
+    "unresolved_attempts",
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "attempts",
+)
+
+
+def empty_usage_totals() -> dict[str, int]:
+    return {key: 0 for key in _USAGE_TOTAL_KEYS}
+
+
+def _usage_total_columns() -> tuple:
     row = UsageAttempt
     held = row.state.in_(("pending", "unresolved"))
-    totals = select(
+    return (
         func.coalesce(func.sum(row.cost_picousd).filter(row.state == "recorded"), 0).label("recorded_cost_picousd"),
         func.coalesce(func.sum(row.cost_picousd).filter(row.state == "reconciled"), 0).label("reconciled_cost_picousd"),
         func.coalesce(func.sum(row.reserved_picousd).filter(held), 0).label("reserved_picousd"),
@@ -69,8 +87,27 @@ async def _usage_totals(session: AsyncSession, client_id: int, period: date) -> 
         func.coalesce(func.sum(row.output_tokens), 0).label("output_tokens"),
         func.coalesce(func.sum(row.total_tokens), 0).label("total_tokens"),
         func.count().label("attempts"),
-    ).where(row.client_id == client_id, row.period == period)
+    )
+
+
+async def _usage_totals(session: AsyncSession, client_id: int, period: date) -> dict[str, int]:
+    row = UsageAttempt
+    totals = select(*_usage_total_columns()).where(row.client_id == client_id, row.period == period)
     return {key: int(value) for key, value in (await session.execute(totals)).mappings().one().items()}
+
+
+async def usage_totals_by_client(session: AsyncSession, period: date) -> dict[int, dict[str, int]]:
+    row = UsageAttempt
+    totals = (
+        select(row.client_id, *_usage_total_columns())
+        .where(row.period == period)
+        .group_by(row.client_id)
+    )
+    rows = (await session.execute(totals)).mappings().all()
+    return {
+        int(item["client_id"]): {key: int(item[key]) for key in _USAGE_TOTAL_KEYS}
+        for item in rows
+    }
 
 
 class Accounting:

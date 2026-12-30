@@ -32,11 +32,48 @@ class AdminError(Exception):
     """An administrative error that can be printed to the terminal."""
 
 
-def _client_name(value: str) -> str:
+def parse_client_name(value: str) -> str:
     name = value.strip()
     if not 1 <= len(name) <= 128 or not name.isprintable():
-        raise argparse.ArgumentTypeError("Client name must contain 1 to 128 printable characters.")
+        raise ValueError("Client name must contain 1 to 128 printable characters.")
     return name
+
+
+def parse_usd_picousd(value: str) -> int:
+    if re.fullmatch(r"[0-9]{1,7}(?:\.[0-9]{1,12})?", value):
+        whole, _, fraction = value.partition(".")
+        picousd = int(whole) * 10**12 + int(fraction.ljust(12, "0"))
+        if picousd <= MAX_MONTHLY_BUDGET_PICOUSD:
+            return picousd
+    raise ValueError("Use 0 to 1000000 USD with up to 12 decimal places.")
+
+
+def parse_budget_picousd(value: str) -> int | None:
+    return None if value == "unlimited" else parse_usd_picousd(value)
+
+
+def parse_period(value: str) -> date:
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}", value):
+        raise ValueError("Use a UTC month in YYYY-MM format.")
+    try:
+        return date.fromisoformat(value + "-01")
+    except ValueError:
+        raise ValueError("Use a UTC month in YYYY-MM format.") from None
+
+
+def format_usd(picousd: int) -> str:
+    whole, frac = divmod(picousd, 10**12)
+    if frac == 0:
+        return f"{whole}.00"
+    text = f"{frac:012d}".rstrip("0")
+    return f"{whole}.{text.ljust(2, '0')}"
+
+
+def _client_name(value: str) -> str:
+    try:
+        return parse_client_name(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
 
 
 def _record_id(value: str) -> int:
@@ -50,23 +87,24 @@ def _record_id(value: str) -> int:
 
 
 def _usd(value: str) -> int:
-    if re.fullmatch(r"[0-9]{1,7}(?:\.[0-9]{1,12})?", value):
-        whole, _, fraction = value.partition(".")
-        picousd = int(whole) * 10**12 + int(fraction.ljust(12, "0"))
-        if picousd <= MAX_MONTHLY_BUDGET_PICOUSD:
-            return picousd
-    raise argparse.ArgumentTypeError("Use 0 to 1000000 USD with up to 12 decimal places.")
+    try:
+        return parse_usd_picousd(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
 
 
 def _budget(value: str) -> int | None:
-    return None if value == "unlimited" else _usd(value)
+    try:
+        return parse_budget_picousd(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
 
 
 def _period(value: str) -> date:
     try:
-        return date.fromisoformat(value + "-01")
-    except ValueError:
-        raise argparse.ArgumentTypeError("Use a UTC month in YYYY-MM format.") from None
+        return parse_period(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
 
 
 def _request_id(value: str) -> str:
@@ -133,27 +171,94 @@ def _client_info(client: Client) -> dict:
     return info
 
 
+async def create_client(
+    session: AsyncSession,
+    name: str,
+    *,
+    rpm: int = DEFAULT_RATE_LIMIT_RPM,
+    burst: int = DEFAULT_RATE_LIMIT_BURST,
+    monthly_budget_picousd: int | None = None,
+) -> Client:
+    client = Client(
+        name=parse_client_name(name),
+        rate_limit_rpm=rpm,
+        rate_limit_burst=burst,
+        monthly_budget_picousd=monthly_budget_picousd,
+    )
+    session.add(client)
+    await session.flush()
+    return client
+
+
+async def list_clients(session: AsyncSession) -> list[Client]:
+    return list(await session.scalars(select(Client).order_by(Client.id)))
+
+
+async def list_api_keys(session: AsyncSession) -> list[dict]:
+    query = (
+        select(ApiKey.id, ApiKey.client_id, Client.name, ApiKey.created_at, ApiKey.revoked_at)
+        .join(Client, Client.id == ApiKey.client_id)
+        .order_by(ApiKey.id.desc())
+    )
+    rows = (await session.execute(query)).all()
+    return [
+        {
+            "key_id": key_id,
+            "client_id": client_id,
+            "client_name": client_name,
+            "created_at": created_at.isoformat(),
+            "revoked_at": revoked_at.isoformat() if revoked_at is not None else None,
+            "revoked": revoked_at is not None,
+        }
+        for key_id, client_id, client_name, created_at, revoked_at in rows
+    ]
+
+
+async def issue_api_key(session: AsyncSession, client_id: int) -> dict:
+    # Serialize key issuance with client disable and budget operations.
+    client = await session.get(Client, client_id, with_for_update=True)
+    if client is None:
+        raise AdminError("Client not found.")
+    if client.disabled_at is not None:
+        raise AdminError("Cannot issue a key for a disabled client.")
+    plaintext = generate_api_key()
+    key = ApiKey(client_id=client.id, key_hash=hash_api_key(plaintext))
+    session.add(key)
+    await session.flush()
+    return {"key_id": key.id, "client_id": client.id, "api_key": plaintext}
+
+
+async def revoke_api_key(session: AsyncSession, key_id: int) -> dict:
+    key = await session.get(ApiKey, key_id, with_for_update=True)
+    if key is None:
+        raise AdminError("API key not found.")
+    if key.revoked_at is None:
+        key.revoked_at = datetime.now(UTC)
+    return {"key_id": key.id, "revoked": True}
+
+
+async def set_client_budget(
+    session: AsyncSession, client_id: int, monthly_budget_picousd: int | None
+) -> Client:
+    client = await session.get(Client, client_id, with_for_update=True)
+    if client is None:
+        raise AdminError("Client not found.")
+    client.monthly_budget_picousd = monthly_budget_picousd
+    return client
+
+
 async def _apply_command(session: AsyncSession, args: argparse.Namespace) -> dict | list[dict]:
     if args.command == "create-client":
-        client = Client(
-            name=args.name, rate_limit_rpm=args.rpm, rate_limit_burst=args.burst,
-            monthly_budget_picousd=args.monthly_usd,
+        client = await create_client(
+            session, args.name, rpm=args.rpm, burst=args.burst, monthly_budget_picousd=args.monthly_usd,
         )
-        session.add(client)
-        await session.flush()
         return _client_info(client)
 
     if args.command == "list-clients":
-        clients = await session.scalars(select(Client).order_by(Client.id))
-        return [_client_info(client) for client in clients]
+        return [_client_info(client) for client in await list_clients(session)]
 
     if args.command == "revoke-key":
-        key = await session.get(ApiKey, args.key_id, with_for_update=True)
-        if key is None:
-            raise AdminError("API key not found.")
-        if key.revoked_at is None:
-            key.revoked_at = datetime.now(UTC)
-        return {"key_id": key.id, "revoked": True}
+        return await revoke_api_key(session, args.key_id)
 
     if args.command == "usage":
         client = await session.get(Client, args.client_id)
@@ -172,6 +277,13 @@ async def _apply_command(session: AsyncSession, args: argparse.Namespace) -> dic
         except ValueError as error:
             raise AdminError(str(error)) from None
 
+    if args.command == "set-budget":
+        client = await set_client_budget(session, args.client_id, args.monthly_usd)
+        return {**_client_info(client), "monthly_budget_picousd": client.monthly_budget_picousd}
+
+    if args.command == "issue-key":
+        return await issue_api_key(session, args.client_id)
+
     # Serialize client updates with key issuance and budget reservation.
     client = await session.get(Client, args.client_id, with_for_update=True)
     if client is None:
@@ -181,21 +293,9 @@ async def _apply_command(session: AsyncSession, args: argparse.Namespace) -> dic
         if client.disabled_at is None:
             client.disabled_at = datetime.now(UTC)
         return {"client_id": client.id, "disabled": True}
-    if args.command == "set-rate-limit":
-        client.rate_limit_rpm = args.rpm
-        client.rate_limit_burst = args.burst
-        return _client_info(client)
-    if args.command == "set-budget":
-        client.monthly_budget_picousd = args.monthly_usd
-        return {**_client_info(client), "monthly_budget_picousd": client.monthly_budget_picousd}
-
-    if client.disabled_at is not None:
-        raise AdminError("Cannot issue a key for a disabled client.")
-    plaintext = generate_api_key()
-    key = ApiKey(client_id=client.id, key_hash=hash_api_key(plaintext))
-    session.add(key)
-    await session.flush()
-    return {"key_id": key.id, "client_id": client.id, "api_key": plaintext}
+    client.rate_limit_rpm = args.rpm
+    client.rate_limit_burst = args.burst
+    return _client_info(client)
 
 
 async def _run_command(args: argparse.Namespace) -> dict | list[dict]:

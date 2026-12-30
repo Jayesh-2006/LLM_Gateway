@@ -13,6 +13,7 @@ from prometheus_fastapi_instrumentator import Instrumentator
 from sqlalchemy import func, select
 from starlette.requests import ClientDisconnect
 
+from .admin_web import AdminSessionStore, build_admin_router
 from .config import Settings
 from .contracts import ApiError, ChatRequest, ErrorResponse, MAX_BODY_BYTES
 from .observability.metrics import GatewayMetrics
@@ -83,9 +84,13 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
         telemetry={"tracing": False, "metrics": False, "logs": False},
     )
+    app.state.admin_sessions = AdminSessionStore()
     Instrumentator(
-        registry=metrics.registry, should_ignore_untemplated=True, excluded_handlers=["/metrics"],
+        registry=metrics.registry,
+        should_ignore_untemplated=True,
+        excluded_handlers=["/metrics", "/admin", "/admin/.*"],
     ).instrument(app).expose(app, include_in_schema=False)
+    app.include_router(build_admin_router(settings))
 
     @app.middleware("http")
     async def identify_request(request: Request, call_next):

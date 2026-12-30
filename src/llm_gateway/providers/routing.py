@@ -1,6 +1,8 @@
 """Run ordered attempts with a committed reservation for each dispatch."""
 
 import asyncio
+import json
+import logging
 from collections.abc import Awaitable, Callable
 
 from httpx import AsyncBaseTransport
@@ -10,6 +12,8 @@ from ..contracts import ChatRequest
 from ..observability.metrics import GatewayMetrics
 from ..storage.accounting import Accounting
 from .adapter import AttemptObservation, UpstreamError, complete
+
+logger = logging.getLogger("uvicorn.error")
 
 
 async def complete_chat(
@@ -75,6 +79,12 @@ async def complete_chat(
                         outcome = "ambiguous"
                     raise
                 finally:
+                    if error_code == "upstream_timeout":
+                        logger.warning(json.dumps({
+                            "event": "upstream_timeout", "request_id": accounting.request_id,
+                            "attempt_id": attempt_id, "provider": deployment.provider,
+                            **observation.timeout_details(),
+                        }))
                     if metrics is not None and observation.dispatched:
                         metrics.record_attempt(
                             provider=deployment.provider, outcome=outcome, fallback_reason=fallback_reason,

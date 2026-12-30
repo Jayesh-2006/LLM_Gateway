@@ -1,6 +1,6 @@
 services:
   gateway:
-    image: llm-gateway-v2-local
+    image: llm-gateway-local
     build: .
     ports:
       - "127.0.0.1:8000:8000"
@@ -23,7 +23,7 @@ services:
     stop_grace_period: 40s
 
   mock-upstream:
-    image: llm-gateway-v2-local
+    image: llm-gateway-local
     pull_policy: never
     command: ["python", "tests/mock_upstream.py", "--port", "9000"]
     # Preserve the gateway's IPv4 loopback policy for HTTP mock deployments.
